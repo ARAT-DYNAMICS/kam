@@ -12,7 +12,7 @@
   <a href="https://huggingface.co/bahattinyunus"><img src="https://img.shields.io/badge/Hugging_Face-8_Sovereign_Models-FFD21E?style=flat-square&logo=huggingface&logoColor=black" alt="Hugging Face Fleet" /></a>
   <img src="https://img.shields.io/badge/Runtime-Air--Gapped_%7C_100%25_Local-0B0F19?style=flat-square" alt="Air-Gapped" />
   <img src="https://img.shields.io/badge/Core-C%2B%2B20_JIT_%C2%B7_eBPF_%3C12%CE%BCs-0EA5E9?style=flat-square" alt="C++20 JIT and eBPF" />
-  <img src="https://img.shields.io/badge/Tests-60%2F60_Passing-10B981?style=flat-square" alt="Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-71%2F71_Passing-10B981?style=flat-square" alt="Tests Passing" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache 2.0" /></a>
 </p>
 
@@ -58,7 +58,7 @@ cd kam
 - **CLI & Test Doğrulama**:
   ```bash
   python cli.py --help
-  python -m unittest discover -s tests -v   # 60/60 OK
+  python -m unittest discover -s tests -v   # 71/71 OK
   ```
 
 ---

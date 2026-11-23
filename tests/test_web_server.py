@@ -553,5 +553,195 @@ class TestWebServer(unittest.TestCase):
             urllib.request.urlopen(req_400)
         self.assertEqual(ctx_400.exception.code, 400)
 
+    def test_memories_crud_api_and_validation(self):
+        import tempfile
+        import urllib.error
+
+        agent = KamWebHandler.llm_client.agent
+        orig_path = agent.memory_path
+        orig_mem = list(agent.episodic_memory)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                agent.memory_path = os.path.join(tmpdir, "web_memories.json")
+                agent.episodic_memory = []
+
+                # 1. GET /api/memories -> başlangıçta boş
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/memories") as resp:
+                    self.assertEqual(resp.status, 200)
+                    data0 = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(data0["total"], 0)
+                    self.assertEqual(data0["memories"], [])
+
+                # 2. POST /api/memories -> oluştur
+                req_add = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/memories",
+                    data=json.dumps({"text": "KAM v3.0 bellek testi", "category": "test"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_add) as resp:
+                    self.assertEqual(resp.status, 200)
+                    created = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(created["status"], "ok")
+                    mem_id = created["id"]
+                    self.assertEqual(created["text"], "KAM v3.0 bellek testi")
+
+                # 3. Boş text -> HTTP 400
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/memories",
+                    data=json.dumps({"text": "   "}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                    urllib.request.urlopen(req_bad)
+                self.assertEqual(ctx_400.exception.code, 400)
+
+                # 4. DELETE /api/memories/<id> -> 200, tekrar silme -> 404
+                req_del = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/memories/{mem_id}",
+                    method="DELETE",
+                )
+                with urllib.request.urlopen(req_del) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read().decode("utf-8"))["status"], "ok")
+
+                req_del_404 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/memories/{mem_id}",
+                    method="DELETE",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_404:
+                    urllib.request.urlopen(req_del_404)
+                self.assertEqual(ctx_404.exception.code, 404)
+        finally:
+            agent.memory_path = orig_path
+            agent.episodic_memory = orig_mem
+
+    def test_schedules_crud_api_and_validation(self):
+        import tempfile
+        import urllib.error
+        from kam.scheduler_engine import KamSchedulerEngine
+
+        agent = KamWebHandler.llm_client.agent
+        orig_sched = agent.scheduler
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                agent.scheduler = KamSchedulerEngine(
+                    storage_path=os.path.join(tmpdir, "web_schedules.json"),
+                    executor=lambda t: {"status": "ok"},
+                )
+
+                # 1. GET /api/schedules -> boş liste
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/schedules") as resp:
+                    self.assertEqual(resp.status, 200)
+                    s0 = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(s0["total"], 0)
+
+                # 2. POST /api/schedules -> görev oluştur
+                req_add = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/schedules",
+                    data=json.dumps({
+                        "title": "Sistem Nöbeti",
+                        "action_type": "notification",
+                        "message": "Her şey yolunda",
+                        "delay_sec": 60,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_add) as resp:
+                    self.assertEqual(resp.status, 200)
+                    created = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn("schedule", created)
+                    self.assertEqual(created["schedule"]["status"], "scheduled")
+                    sched_id = created["schedule"]["id"]
+
+                # 3. Geçersiz payload -> HTTP 400
+                for bad_payload in (
+                    {"title": ""},
+                    {"title": "X", "action_type": "invalid_type"},
+                    {"title": "X", "delay_sec": 0},
+                ):
+                    req_bad = urllib.request.Request(
+                        f"http://127.0.0.1:{self.port}/api/schedules",
+                        data=json.dumps(bad_payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                        urllib.request.urlopen(req_bad)
+                    self.assertEqual(ctx_400.exception.code, 400)
+
+                # 4. DELETE /api/schedules/<id> -> 200, tekrar -> 404
+                req_del = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/schedules/{sched_id}",
+                    method="DELETE",
+                )
+                with urllib.request.urlopen(req_del) as resp:
+                    self.assertEqual(resp.status, 200)
+                req_del_404 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/schedules/{sched_id}",
+                    method="DELETE",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_404:
+                    urllib.request.urlopen(req_del_404)
+                self.assertEqual(ctx_404.exception.code, 404)
+        finally:
+            agent.scheduler = orig_sched
+
+    def test_memories_and_schedules_missing_file_resilience(self):
+        import tempfile
+        from kam.scheduler_engine import KamSchedulerEngine
+
+        agent = KamWebHandler.llm_client.agent
+        orig_path = agent.memory_path
+        orig_mem = list(agent.episodic_memory)
+        orig_sched = agent.scheduler
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                agent.memory_path = os.path.join(tmpdir, "does_not_exist_mem.json")
+                agent.episodic_memory = []
+                agent.scheduler = KamSchedulerEngine(
+                    storage_path=os.path.join(tmpdir, "does_not_exist_sched.json"),
+                    executor=lambda t: {"status": "ok"},
+                )
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/memories") as r1:
+                    self.assertEqual(r1.status, 200)
+                    self.assertEqual(json.loads(r1.read().decode("utf-8"))["total"], 0)
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/schedules") as r2:
+                    self.assertEqual(r2.status, 200)
+                    self.assertEqual(json.loads(r2.read().decode("utf-8"))["total"], 0)
+        finally:
+            agent.memory_path = orig_path
+            agent.episodic_memory = orig_mem
+            agent.scheduler = orig_sched
+
+    def test_clear_chat_syncs_active_session_api(self):
+        import tempfile
+        from kam.web_server import _SessionStore
+
+        orig_store = KamWebHandler.session_store
+        orig_history = list(KamWebHandler.llm_client.conversation_history)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                KamWebHandler.session_store = _SessionStore(os.path.join(tmpdir, "clear_sess.json"))
+                KamWebHandler.llm_client.conversation_history = [
+                    {"role": "user", "content": "Merhaba"},
+                    {"role": "assistant", "content": "Hoş geldiniz."},
+                ]
+                KamWebHandler.session_store.sync_active_session(KamWebHandler.llm_client)
+
+                req_clr = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/clear_chat",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_clr) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read().decode("utf-8"))["status"], "ok")
+                self.assertEqual(len(KamWebHandler.llm_client.conversation_history), 0)
+                listed = KamWebHandler.session_store.list_sessions()
+                active = KamWebHandler.session_store.get_session(listed["active_id"])
+                self.assertEqual(active["message_count"], 0)
+        finally:
+            KamWebHandler.session_store = orig_store
+            KamWebHandler.llm_client.conversation_history[:] = orig_history
+
 if __name__ == "__main__":
     unittest.main()

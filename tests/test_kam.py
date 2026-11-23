@@ -1099,5 +1099,224 @@ class TestKam(unittest.TestCase):
         self.assertIn("coding", matrix["category_routes"])
         self.assertIn("computer_use", matrix["category_routes"])
 
+    def test_v3_scheduler_engine_lifecycle_and_validation(self):
+        import tempfile
+        from kam.scheduler_engine import KamSchedulerEngine
+
+        executed = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store_path = os.path.join(tmpdir, "kam_schedules.json")
+            sched = KamSchedulerEngine(
+                storage_path=store_path,
+                executor=lambda task: (executed.append(task["id"]), {"status": "ok"})[1],
+            )
+
+            # Geçersiz girişler ValueError fırlatmalı
+            with self.assertRaises(ValueError):
+                sched.add_task("")
+            with self.assertRaises(ValueError):
+                sched.add_task("Kötü Tür", action_type="destroy_all")
+            with self.assertRaises(ValueError):
+                sched.add_task("Negatif Süre", delay_sec=0)
+
+            # Tek seferlik ve tekrarlı görev ekleme + diskten yeniden yükleme
+            t_once = sched.add_task("Tek Seferlik Nöbet", action_type="notification", payload={"message": "Hazır"}, delay_sec=5)
+            t_rec = sched.add_task("Periyodik Denetim", action_type="workflow", payload={"workflow": "system_health_audit"}, interval_sec=10)
+            self.assertEqual(len(sched.list_tasks()), 2)
+            self.assertTrue(os.path.isfile(store_path))
+
+            reloaded = KamSchedulerEngine(storage_path=store_path, executor=lambda t: {"status": "ok"})
+            self.assertEqual(len(reloaded.list_tasks()), 2)
+
+            # Zamanı gelen görevleri tetikle
+            due_now = max(t_once["next_run_at"], t_rec["next_run_at"]) + 1.0
+            ran = sched.run_due_tasks(now_ts=due_now)
+            self.assertEqual(len(ran), 2)
+            self.assertEqual(len(executed), 2)
+
+            by_id = {t["id"]: t for t in sched.list_tasks()}
+            self.assertEqual(by_id[t_once["id"]]["status"], "completed")
+            self.assertEqual(by_id[t_once["id"]]["run_count"], 1)
+            self.assertEqual(by_id[t_rec["id"]]["run_count"], 1)
+            self.assertGreater(by_id[t_rec["id"]]["next_run_at"], due_now)
+
+            # Arka plan döngüsü başlat/durdur + silme
+            sched.start()
+            sched.stop()
+            self.assertTrue(sched.delete_task(t_once["id"]))
+            self.assertFalse(sched.delete_task("nonexistent_id"))
+            self.assertEqual(len(sched.list_tasks()), 1)
+
+    def test_v3_agent_schedule_task_tool_and_host_bridge(self):
+        import tempfile
+        from kam.scheduler_engine import KamSchedulerEngine
+
+        agent = KamAutonomousAgent()
+        tool_names = {t["name"] for t in agent.list_agent_tools()}
+        self.assertIn("schedule_task", tool_names)
+
+        orig_scheduler = agent.scheduler
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                agent.scheduler = KamSchedulerEngine(
+                    storage_path=os.path.join(tmpdir, "agent_sched.json"),
+                    executor=lambda t: {"status": "ok"},
+                )
+                add_res = agent.execute_tool(
+                    "schedule_task",
+                    {"action": "add", "title": "Ajan Hatırlatıcı", "action_type": "notification", "message": "Kontrol", "delay_sec": 30},
+                )
+                self.assertEqual(add_res["status"], "success")
+                tid = add_res["task"]["id"]
+
+                list_res = agent.execute_tool("schedule_task", {"action": "list"})
+                self.assertEqual(list_res["status"], "success")
+                self.assertEqual(len(list_res["schedules"]), 1)
+
+                # CodeAct host.schedule(...) köprüsü
+                py_res = agent.execute_tool("execute_python_code", {"code": "print(len(host.schedule(action='list')['schedules']))"})
+                self.assertEqual(py_res["status"], "success")
+                self.assertEqual(py_res["stdout"], "1")
+
+                del_res = agent.execute_tool("schedule_task", {"action": "delete", "task_id": tid})
+                self.assertEqual(del_res["status"], "success")
+                self.assertEqual(len(agent.execute_tool("schedule_task", {"action": "list"})["schedules"]), 0)
+        finally:
+            agent.scheduler = orig_scheduler
+
+    def test_v3_agent_add_and_delete_memory_persistence(self):
+        import tempfile
+
+        agent = KamAutonomousAgent()
+        orig_path = agent.memory_path
+        orig_mem = list(agent.episodic_memory)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                agent.memory_path = os.path.join(tmpdir, "episodic.json")
+                agent.episodic_memory = []
+
+                m1 = agent.add_memory("Komutan RTX 5060 üzerinde çalışıyor.", category="hardware")
+                self.assertIn("id", m1)
+                self.assertEqual(m1["text"], "Komutan RTX 5060 üzerinde çalışıyor.")
+                self.assertTrue(os.path.isfile(agent.memory_path))
+
+                # Diskten okuma doğrulaması
+                with open(agent.memory_path, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.assertEqual(len(saved["memories"]), 1)
+
+                self.assertTrue(agent.delete_memory(m1["id"]))
+                self.assertFalse(agent.delete_memory(999999))
+                self.assertEqual(len(agent.episodic_memory), 0)
+        finally:
+            agent.memory_path = orig_path
+            agent.episodic_memory = orig_mem
+
+    def test_v3_auto_explicit_memory_capture_and_dedup(self):
+        import tempfile
+        from unittest.mock import patch
+        from kam.real_llm import UniversalLLMClient
+
+        client = UniversalLLMClient(ollama_url="http://127.0.0.1:9")
+        client.set_model("kam:apex")
+        orig_path = client.agent.memory_path
+        orig_mem = list(client.agent.episodic_memory)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                client.agent.memory_path = os.path.join(tmpdir, "auto_mem.json")
+                client.agent.episodic_memory = []
+
+                for prompt_txt in (
+                    "hatırla: Mimarın favori dili Python ve C++20'dir.",
+                    "unutma: Gece nöbeti 03:00'te başlar.",
+                    "hafızana kaydet: Proje deposu KAM v3.0 sürümündedir.",
+                    "remember: Always use UTF-8 encoding on Windows.",
+                ):
+                    cap = client._capture_explicit_memory(prompt_txt)
+                    self.assertIsNotNone(cap)
+                    self.assertIn("HAFIZAYA MÜHÜRLENDİ", cap)
+
+                self.assertEqual(len(client.agent.episodic_memory), 4)
+
+                # Aynı bilginin tekrarı çoğaltılmamalı (dedup) ve generate_stream rozeti üretmeli
+                with patch.object(client, "check_ollama_alive", return_value=True), \
+                     patch.object(client, "_stream_ollama_step", return_value=iter(["Mühürlendi."])):
+                    out_dup = "".join(client.generate_stream("hatırla: Mimarın favori dili Python ve C++20'dir."))
+                self.assertIn("HAFIZAYA MÜHÜRLENDİ", out_dup)
+                self.assertEqual(len(client.agent.episodic_memory), 4)
+        finally:
+            client.agent.memory_path = orig_path
+            client.agent.episodic_memory = orig_mem
+
+    def test_v3_stream_performance_telemetry(self):
+        import threading
+        from unittest.mock import patch
+        from kam.real_llm import UniversalLLMClient
+
+        client = UniversalLLMClient(ollama_url="http://127.0.0.1:9")
+        client.set_model("kam:apex")
+
+        with patch.object(client, "check_ollama_alive", return_value=True), \
+             patch.object(client, "_stream_ollama_step", return_value=iter(["Dirlik ", "ve ", "nizam ", "kaimdir."])):
+            out = "".join(client.generate_stream("Kısa selam"))
+        self.assertIn("kaimdir", out)
+        m = client.get_last_stream_metrics()
+        self.assertGreaterEqual(m["elapsed_ms"], 0.0)
+        self.assertGreaterEqual(m["approx_tokens"], 1)
+        self.assertEqual(m["chunks"], 4)
+        self.assertFalse(m["aborted"])
+
+        # İptal edilen akışta aborted=True kaydedilmeli
+        ev = threading.Event()
+        ev.set()
+        "".join(client.generate_stream("İptal", abort_event=ev))
+        m_abort = client.get_last_stream_metrics()
+        self.assertTrue(m_abort["aborted"])
+
+    def test_v3_knowledge_add_runtime_fact_and_idf_rebuild(self):
+        ke = LocalKnowledgeEngine()
+        add_res = ke.add_runtime_fact(
+            "Altay Kuantum Protokolü",
+            "Altay Kuantum Protokolü 2026 yılında KAM v3.0 çekirdeğine eklendi.",
+        )
+        self.assertEqual(add_res["status"], "ok")
+        self.assertFalse(add_res["updated"])
+        ans = ke.query("Altay Kuantum Protokolü nedir?")
+        self.assertIsNotNone(ans)
+        self.assertIn("2026", ans)
+
+        # Aynı anahtar ile güncelleme (in-place update)
+        upd_res = ke.add_runtime_fact(
+            "Altay Kuantum Protokolü",
+            "Altay Kuantum Protokolü 2027 sürümüyle güncellendi.",
+        )
+        self.assertTrue(upd_res["updated"])
+        ans2 = ke.query("Altay Kuantum Protokolü nedir?")
+        self.assertIn("2027", ans2)
+
+        # Boş anahtar/içerik reddi
+        self.assertEqual(ke.add_runtime_fact("", "boş anahtar")["status"], "error")
+        self.assertEqual(ke.add_runtime_fact("geçerli_anahtar", "")["status"], "error")
+
+    def test_v3_hardware_model_recommendation_tiers(self):
+        # 8GB RTX 5060 + 64GB RAM -> kam:apex + 16384 ctx
+        rtx5060 = CognitiveCouncilRouter.recommend_model_for_hardware(vram_gb=8, ram_gb=64)
+        self.assertEqual(rtx5060["recommended_model"], "kam:apex")
+        self.assertEqual(rtx5060["num_ctx"], 16384)
+        self.assertEqual(rtx5060["num_gpu"], 99)
+
+        # 24GB iş istasyonu -> kam:apex + 32768 ctx
+        rtx4090 = CognitiveCouncilRouter.recommend_model_for_hardware(vram_gb=24, ram_gb=64)
+        self.assertEqual(rtx4090["recommended_model"], "kam:apex")
+        self.assertGreaterEqual(rtx4090["num_ctx"], 32768)
+
+        # 6GB VRAM -> kam:7b
+        mid_gpu = CognitiveCouncilRouter.recommend_model_for_hardware(vram_gb=6, ram_gb=16)
+        self.assertEqual(mid_gpu["recommended_model"], "kam:7b")
+
+        # Ultra kısıtlı uç donanım (0 VRAM, 2GB RAM) -> kam:1.5b
+        micro_edge = CognitiveCouncilRouter.recommend_model_for_hardware(vram_gb=0, ram_gb=2)
+        self.assertEqual(micro_edge["recommended_model"], "kam:1.5b")
+
 if __name__ == "__main__":
     unittest.main()

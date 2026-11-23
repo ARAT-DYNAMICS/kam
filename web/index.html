@@ -171,9 +171,10 @@
     </div>
 
     <div class="drawer-tabs">
-      <button class="drawer-tab active" onclick="switchDrawerTab('telemetry', this)">Telemetri &amp; Kriz</button>
-      <button class="drawer-tab" onclick="switchDrawerTab('jit', this)">C++20 JIT &amp; Kayıt</button>
-      <button class="drawer-tab" onclick="switchDrawerTab('console', this)">Savunma &amp; Filo</button>
+      <button type="button" class="drawer-tab active" onclick="switchDrawerTab('telemetry', this)">Telemetri</button>
+      <button type="button" class="drawer-tab" onclick="switchDrawerTab('jit', this)">C++20 JIT</button>
+      <button type="button" class="drawer-tab" onclick="switchDrawerTab('console', this)">Savunma</button>
+      <button type="button" class="drawer-tab" onclick="switchDrawerTab('memory', this)">Hafıza &amp; Plan</button>
     </div>
 
     <div class="drawer-content">
@@ -413,6 +414,46 @@ extern "C" int kam_hotpatch_entry(const uint8_t* frame, size_t len) noexcept {
           </div>
         </div>
       </div>
+
+      <!-- SEKME 4: UZUN SÜRELİ HAFIZA & OTONOM ZAMANLAYICI -->
+      <div class="drawer-tab-pane" id="drawer-pane-memory">
+        <div class="hud-section">
+          <h3 class="hud-section-title">Uzun Süreli Hafıza</h3>
+          <div class="drawer-inline-form">
+            <input
+              type="text"
+              id="memory-input"
+              class="drawer-inline-input"
+              placeholder="Kalıcı bilgi veya tercih ekle..."
+              aria-label="Yeni hafıza kaydı">
+            <button type="button" id="btn-add-memory" class="drawer-inline-btn" onclick="addMemory()">Ekle</button>
+          </div>
+          <div class="memories-list" id="memories-list"></div>
+        </div>
+
+        <div class="hud-section">
+          <h3 class="hud-section-title">Otonom Zamanlayıcı</h3>
+          <div class="drawer-inline-form">
+            <input
+              type="text"
+              id="schedule-title-input"
+              class="drawer-inline-input"
+              placeholder="Görev veya hatırlatıcı..."
+              aria-label="Zamanlanmış görev başlığı">
+            <input
+              type="number"
+              id="schedule-delay-input"
+              class="drawer-inline-num"
+              value="60"
+              min="5"
+              max="86400"
+              title="Gecikme (saniye)"
+              aria-label="Gecikme saniyesi">
+            <button type="button" id="btn-add-schedule" class="drawer-inline-btn" onclick="addSchedule()">Planla</button>
+          </div>
+          <div class="schedules-list" id="schedules-list"></div>
+        </div>
+      </div>
     </div>
   </aside>
 
@@ -485,6 +526,15 @@ extern "C" int kam_hotpatch_entry(const uint8_t* frame, size_t len) noexcept {
         <button type="button" id="btn-new-session" class="btn-new-session" onclick="createNewSession()" title="Yeni Oturum Başlat">+ Yeni</button>
         <button type="button" class="drawer-close-btn" onclick="toggleSessionsDrawer()" title="Kapat (Esc)" aria-label="Oturum Çekmecesini Kapat">&#10005;</button>
       </div>
+    </div>
+    <div class="sessions-search-wrap">
+      <input
+        type="text"
+        id="session-search-input"
+        class="sessions-search-input"
+        placeholder="Oturumlarda ara..."
+        oninput="filterSessions(this.value)"
+        aria-label="Oturumlarda ara">
     </div>
     <div class="sessions-list" id="sessions-list"></div>
   </aside>

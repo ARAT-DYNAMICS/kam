@@ -26,9 +26,11 @@ let oscPhase = 0.0;
 let codeBlockCounter = 0;
 const codeBlockStore = {};
 
-// Sprint 1 Durumları: Oturumlar, Ekli Dosyalar, Sesli Giriş/TTS, İş Akışları
+// Sprint 1 & 2 Durumları: Oturumlar, Ekli Dosyalar, Sesli Giriş/TTS, İş Akışları, Hafıza/Plan
 let sessionsCache = [];
 let activeSessionId = null;
+let sessionSearchQuery = "";
+let lastSubmittedPrompt = "";
 let attachedFiles = [];
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_ATTACHED_FILES = 5;
@@ -926,13 +928,16 @@ async function quickSwitchModel(modelName) {
 window.addEventListener("DOMContentLoaded", () => {
   ensureStopButton();
   initFileAttachments();
-  appendKernelLog("KAM-CORE", "Egemen Bilişsel Komuta Merkezi (v3.0 Sprint-1 Apex) başlatıldı.", "ok");
+  initMemoryAndScheduleInputs();
+  appendKernelLog("KAM-CORE", "Egemen Bilişsel Komuta Merkezi (v3.0 Apex) başlatıldı.", "ok");
   appendKernelLog("eBPF-RING", "Linux eBPF SPSC RingBuffer (<12 us) senkronize.", "ok");
   appendKernelLog("UFO2-AGENT", "Tam Yetkili Win32 UIA & CodeAct Bilgisayar Ajanı nöbette.", "jit");
   fetchTelemetry();
   fetchModels();
   loadSessions();
   loadWorkflows();
+  loadMemories();
+  loadSchedules();
   setInterval(fetchTelemetry, 1800);
 });
 
@@ -971,6 +976,10 @@ function switchDrawerTab(tabId, btnEl) {
   document.querySelectorAll(".drawer-tab-pane").forEach(p => p.classList.remove("active"));
   const target = document.getElementById(`drawer-pane-${tabId}`);
   if (target) target.classList.add("active");
+  if (tabId === "memory") {
+    loadMemories();
+    loadSchedules();
+  }
 }
 
 function resetToHomeView() {
@@ -1193,6 +1202,7 @@ async function submitMessage() {
     : text;
 
   if (text) recordPromptHistory(text);
+  lastSubmittedPrompt = promptText;
   userScrolledUp = false;
   appendMessage("user", displayUserText);
   appendKernelLog("KAM-QUERY", `İstem işleniyor: ${promptText.slice(0, 56)}`, "ok");
@@ -1205,6 +1215,8 @@ async function submitMessage() {
   const kamBubble = createMessageBubble("kam");
   const bubbleScopeId = `msg_${++messageBubbleCounter}`;
   let accumulatedText = "";
+  let streamChunkCount = 0;
+  const streamStartTime = performance.now();
   let renderScheduled = false;
   let rafId = null;
 
@@ -1280,6 +1292,7 @@ async function submitMessage() {
             if (data.token.includes("⚡ [OTONOM AJAN İCRASI //")) {
               appendKernelLog("UFO2-EXEC", "Bilgisayar ajanı gerçek sistem aracını icra etti.", "jit");
             }
+            streamChunkCount++;
             accumulatedText += data.token;
             scheduleRender();
           }
@@ -1313,22 +1326,29 @@ async function submitMessage() {
 
     flushRender();
 
+    const elapsedSec = Math.max(0.05, (performance.now() - streamStartTime) / 1000);
+    const approxTokens = Math.max(streamChunkCount, Math.ceil(accumulatedText.length / 4));
+    const tokPerSec = Math.max(1, Math.round(approxTokens / elapsedSec));
+
     if (!accumulatedText.trim()) {
       kamBubble.innerHTML = "<p>KAM Zihni aktif. Sistem telemetrisi ve bilişsel nöronlar dengede.</p>";
     } else {
-      attachMessageActions(kamBubble, accumulatedText);
+      attachMessageActions(kamBubble, accumulatedText, { promptText, elapsedSec, tokPerSec });
     }
-    appendKernelLog("KAM-DONE", "Bilişsel yanıt akışı tamamlandı.", "ok");
+    appendKernelLog("KAM-DONE", `Bilişsel yanıt akışı tamamlandı (${elapsedSec.toFixed(1)}s · ${tokPerSec} tok/s).`, "ok");
   } catch (err) {
     if (err && err.name === "AbortError") {
       wasAborted = true;
       flushRender();
+      const elapsedSec = Math.max(0.05, (performance.now() - streamStartTime) / 1000);
+      const approxTokens = Math.max(streamChunkCount, Math.ceil(accumulatedText.length / 4));
+      const tokPerSec = Math.max(1, Math.round(approxTokens / elapsedSec));
       if (accumulatedText.trim()) {
         kamBubble.insertAdjacentHTML(
           "beforeend",
           `<div class="stream-aborted-note" style="margin-top:8px;font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono);">⏹ Akış kullanıcı tarafından durduruldu.</div>`
         );
-        attachMessageActions(kamBubble, accumulatedText);
+        attachMessageActions(kamBubble, accumulatedText, { promptText, elapsedSec, tokPerSec });
       } else {
         kamBubble.innerHTML = `<span style="color:var(--text-muted);font-family:var(--font-mono);font-size:12.5px;">⏹ Akış durduruldu.</span>`;
       }
@@ -1804,6 +1824,16 @@ const COMMAND_PALETTE_ITEMS = [
   { title: "Sohbeti Markdown Olarak Dışa Aktar", desc: "Aktif konuşmayı .md dosyası olarak indir", badge: "Dışa Aktar", action: () => exportChat() },
   { title: "Oturum Geçmişini Aç", desc: "Kayıtlı sohbet oturumları arasında geçiş yap", badge: "Oturum", action: () => toggleSessionsDrawer() },
   { title: "Yeni Sohbet Oturumu Başlat", desc: "Temiz bir kalıcı oturum oluştur", badge: "Oturum", action: () => createNewSession() },
+  { title: "Hafıza & Zamanlayıcı Panelini Aç", desc: "Uzun süreli hafıza kayıtlarını ve otonom zamanlayıcıları yönet", badge: "Hafıza", action: () => {
+    const drawer = document.getElementById("hud-drawer");
+    const backdrop = document.getElementById("hud-backdrop");
+    if (drawer && !drawer.classList.contains("active")) {
+      drawer.classList.add("active");
+      if (backdrop) backdrop.classList.add("active");
+    }
+    const memTabBtn = document.querySelectorAll(".drawer-tab")[3];
+    switchDrawerTab("memory", memTabBtn || null);
+  } },
   { title: "Sesli Komut Girişi (Türkçe)", desc: "Web Speech API ile mikrofon dinlemeyi aç/kapat", badge: "Ses", action: () => toggleVoiceInput() },
   { title: "İş Akışı: Sistem Sağlık Denetimi", desc: "Otonom donanım, CPU/RAM/disk ve süreç sağlık denetimi", badge: "İş Akışı", action: () => runWorkflow("system_health_audit", "Sistem Sağlık Denetimi") },
   { title: "İş Akışı: Repo Kod Denetimi", desc: "Proje yapısı, dosya istatistikleri ve kod taraması", badge: "İş Akışı", action: () => runWorkflow("repo_code_audit", "Repo Kod Denetimi") },
@@ -2040,20 +2070,30 @@ async function loadSessions() {
   }
 }
 
+function filterSessions(query) {
+  sessionSearchQuery = String(query || "").toLocaleLowerCase("tr-TR").trim();
+  renderSessionsList();
+}
+
 function renderSessionsList() {
   const listEl = document.getElementById("sessions-list");
   if (!listEl) return;
   listEl.innerHTML = "";
 
-  if (!sessionsCache || sessionsCache.length === 0) {
+  const allSessions = Array.isArray(sessionsCache) ? sessionsCache : [];
+  const filtered = sessionSearchQuery
+    ? allSessions.filter(s => String(s.title || "Yeni Sohbet").toLocaleLowerCase("tr-TR").includes(sessionSearchQuery))
+    : allSessions;
+
+  if (filtered.length === 0) {
     const empty = document.createElement("div");
     empty.className = "sessions-empty";
-    empty.textContent = "Henüz kayıtlı oturum yok.";
+    empty.textContent = sessionSearchQuery ? "Eşleşen oturum bulunamadı." : "Henüz kayıtlı oturum yok.";
     listEl.appendChild(empty);
     return;
   }
 
-  sessionsCache.forEach(session => {
+  filtered.forEach(session => {
     const sid = session.id;
     const isActive = sid && sid === activeSessionId;
     const item = document.createElement("div");
@@ -2197,21 +2237,62 @@ async function switchSession(sessionId) {
   }
 }
 
+async function replaySessionMessages(sessionId) {
+  const history = document.getElementById("chat-history");
+  const hero = document.getElementById("welcome-hero");
+  if (history) history.innerHTML = "";
+
+  if (!sessionId) {
+    if (hero) hero.style.display = "flex";
+    return;
+  }
+
+  try {
+    const getRes = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    if (!getRes.ok) {
+      if (hero) hero.style.display = "flex";
+      return;
+    }
+    const getData = await getRes.json();
+    const messages = getData.messages || (getData.session && getData.session.messages) || [];
+    if (!Array.isArray(messages) || messages.length === 0) {
+      if (hero) hero.style.display = "flex";
+      return;
+    }
+    if (hero) hero.style.display = "none";
+    messages.forEach(m => {
+      const role = (m.role || "").toLowerCase();
+      const content = m.content || "";
+      if (!content) return;
+      if (role === "user") {
+        appendMessage("user", content);
+      } else if (role === "assistant" || role === "kam") {
+        appendMessage("kam", content);
+      }
+    });
+    smartScrollToBottom(true, false);
+  } catch (err) {
+    if (hero) hero.style.display = "flex";
+  }
+}
+
 async function deleteSession(sessionId) {
   if (!sessionId) return;
+  const wasActive = sessionId === activeSessionId;
   try {
     const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE"
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    if (sessionId === activeSessionId) {
-      activeSessionId = null;
-      const history = document.getElementById("chat-history");
-      if (history) history.innerHTML = "";
-      const hero = document.getElementById("welcome-hero");
-      if (hero) hero.style.display = "flex";
+    const delData = await res.json().catch(() => ({}));
+    if (wasActive) {
+      activeSessionId = delData.active_id || delData.active_session_id || null;
     }
     await loadSessions();
+    if (wasActive) {
+      // Backend'in otomatik aktif ettiği yedek oturumun mesajlarını yükle (boş ekran bırakma)
+      await replaySessionMessages(activeSessionId);
+    }
     showToast("Oturum silindi", "info");
   } catch (err) {
     showToast("Oturum silinemedi", "error");
@@ -2481,21 +2562,78 @@ function speakMessageText(btnEl, rawText) {
   window.speechSynthesis.speak(utter);
 }
 
-function attachMessageActions(bubbleEl, rawText) {
-  if (!bubbleEl || typeof window.speechSynthesis === "undefined") return;
+function regeneratePrompt(promptText) {
+  const clean = String(promptText || lastSubmittedPrompt || "").trim();
+  if (!clean) {
+    showToast("Yeniden üretilecek istem bulunamadı", "info");
+    return;
+  }
+  if (isProcessing) {
+    showToast("Önce aktif akışı durdurun", "warn");
+    return;
+  }
+  sendPrompt(clean);
+}
+
+function attachMessageActions(bubbleEl, rawText, meta = {}) {
+  if (!bubbleEl || !rawText) return;
   if (bubbleEl.querySelector(".msg-actions")) return;
 
   const actions = document.createElement("div");
   actions.className = "msg-actions";
 
-  const ttsBtn = document.createElement("button");
-  ttsBtn.type = "button";
-  ttsBtn.className = "msg-tts-btn";
-  ttsBtn.title = "Sesli Oku / Durdur";
-  ttsBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg><span>Sesli Oku</span>`;
-  ttsBtn.addEventListener("click", () => speakMessageText(ttsBtn, rawText));
+  // 1) Kopyala (.msg-copy-btn)
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "msg-copy-btn";
+  copyBtn.title = "Yanıtı Kopyala";
+  copyBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg><span>Kopyala</span>`;
+  copyBtn.addEventListener("click", async () => {
+    const ok = await copyTextToClipboard(rawText);
+    if (ok) {
+      showToast("Yanıt panoya kopyalandı", "success");
+      const span = copyBtn.querySelector("span");
+      if (span) {
+        span.textContent = "✓ Kopyalandı";
+        setTimeout(() => { span.textContent = "Kopyala"; }, 1600);
+      }
+    } else {
+      showToast("Yanıt kopyalanamadı", "error");
+    }
+  });
+  actions.appendChild(copyBtn);
 
-  actions.appendChild(ttsBtn);
+  // 2) Yeniden Üret (.msg-regen-btn)
+  const regenTarget = meta.promptText || "";
+  if (regenTarget) {
+    const regenBtn = document.createElement("button");
+    regenBtn.type = "button";
+    regenBtn.className = "msg-regen-btn";
+    regenBtn.title = "Yanıtı Yeniden Üret";
+    regenBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg><span>Yeniden Üret</span>`;
+    regenBtn.addEventListener("click", () => regeneratePrompt(regenTarget));
+    actions.appendChild(regenBtn);
+  }
+
+  // 3) Sesli Oku (.msg-tts-btn)
+  if (typeof window.speechSynthesis !== "undefined") {
+    const ttsBtn = document.createElement("button");
+    ttsBtn.type = "button";
+    ttsBtn.className = "msg-tts-btn";
+    ttsBtn.title = "Sesli Oku / Durdur";
+    ttsBtn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg><span>Sesli Oku</span>`;
+    ttsBtn.addEventListener("click", () => speakMessageText(ttsBtn, rawText));
+    actions.appendChild(ttsBtn);
+  }
+
+  // 4) Hız / Süre Rozeti (.msg-meta-speed)
+  if (meta && typeof meta.elapsedSec === "number" && typeof meta.tokPerSec === "number") {
+    const speedPill = document.createElement("span");
+    speedPill.className = "msg-meta-speed";
+    speedPill.textContent = `${meta.elapsedSec.toFixed(1)}s · ${meta.tokPerSec} tok/s`;
+    actions.appendChild(speedPill);
+  }
+
   bubbleEl.appendChild(actions);
 }
 
@@ -2590,5 +2728,243 @@ async function runWorkflow(workflowId, titleLabel = "") {
   } catch (err) {
     kamBubble.innerHTML = `<p>❌ İş akışı çalıştırılamadı: ${escapeHtml(err.message || "bağlantı hatası")}</p>`;
     showToast("İş akışı çalıştırılamadı", "error");
+  }
+}
+
+// ============================================================================
+// 14. UZUN SÜRELİ HAFIZA (/api/memories) VE OTONOM ZAMANLAYICI (/api/schedules)
+// ============================================================================
+function initMemoryAndScheduleInputs() {
+  const memInput = document.getElementById("memory-input");
+  if (memInput) {
+    memInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addMemory();
+      }
+    });
+  }
+  const schedInput = document.getElementById("schedule-title-input");
+  if (schedInput) {
+    schedInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addSchedule();
+      }
+    });
+  }
+}
+
+async function loadMemories() {
+  try {
+    const res = await fetch("/api/memories");
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = Array.isArray(data) ? data : (Array.isArray(data.memories) ? data.memories : []);
+    renderMemoriesList(list);
+  } catch (err) {
+    console.warn("Hafıza kayıtları yüklenemedi:", err);
+  }
+}
+
+function renderMemoriesList(memories) {
+  const container = document.getElementById("memories-list");
+  if (!container) return;
+  container.innerHTML = "";
+
+  if (!memories || memories.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "drawer-empty";
+    empty.textContent = "Henüz uzun süreli hafıza kaydı yok.";
+    container.appendChild(empty);
+    return;
+  }
+
+  memories.forEach(mem => {
+    const memId = mem.id;
+    const item = document.createElement("div");
+    item.className = "memory-item";
+
+    const body = document.createElement("div");
+    body.className = "memory-item-body";
+    body.style.minWidth = "0";
+    body.style.flex = "1";
+
+    const textEl = document.createElement("div");
+    textEl.className = "memory-text";
+    textEl.textContent = mem.text || mem.content || "";
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "memory-meta";
+    const cat = mem.category || "genel";
+    const ts = formatSessionTime(mem.timestamp || mem.created_at);
+    metaEl.textContent = ts ? `${cat} · ${ts}` : cat;
+
+    body.appendChild(textEl);
+    body.appendChild(metaEl);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "memory-delete-btn";
+    delBtn.title = "Hafıza Kaydını Sil";
+    delBtn.setAttribute("aria-label", "Hafıza Kaydını Sil");
+    delBtn.innerHTML = "&#10005;";
+    delBtn.addEventListener("click", () => deleteMemory(memId));
+
+    item.appendChild(body);
+    item.appendChild(delBtn);
+    container.appendChild(item);
+  });
+}
+
+async function addMemory() {
+  const input = document.getElementById("memory-input");
+  const text = (input ? input.value : "").trim();
+  if (!text) {
+    showToast("Lütfen kaydedilecek bir hafıza notu yazın", "warn");
+    return;
+  }
+  try {
+    const res = await fetch("/api/memories", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, category: "user_note" })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (input) input.value = "";
+    await loadMemories();
+    showToast("Hafızaya kaydedildi", "success");
+    appendKernelLog("KAM-MEM", `Yeni hafıza kaydı eklendi: ${text.slice(0, 48)}`, "ok");
+  } catch (err) {
+    showToast(`Hafıza kaydı eklenemedi: ${err.message || "hata"}`, "error");
+  }
+}
+
+async function deleteMemory(memId) {
+  if (memId === undefined || memId === null || memId === "") return;
+  try {
+    const res = await fetch(`/api/memories/${encodeURIComponent(memId)}`, {
+      method: "DELETE"
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    await loadMemories();
+    showToast("Hafıza kaydı silindi", "info");
+  } catch (err) {
+    showToast("Hafıza kaydı silinemedi", "error");
+  }
+}
+
+async function loadSchedules() {
+  try {
+    const res = await fetch("/api/schedules");
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = Array.isArray(data) ? data : (Array.isArray(data.schedules) ? data.schedules : []);
+    renderSchedulesList(list);
+  } catch (err) {
+    console.warn("Zamanlayıcılar yüklenemedi:", err);
+  }
+}
+
+function renderSchedulesList(schedules) {
+  const container = document.getElementById("schedules-list");
+  if (!container) return;
+  container.innerHTML = "";
+
+  if (!schedules || schedules.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "drawer-empty";
+    empty.textContent = "Aktif zamanlanmış görev yok.";
+    container.appendChild(empty);
+    return;
+  }
+
+  schedules.forEach(sc => {
+    const schedId = sc.id;
+    const item = document.createElement("div");
+    item.className = "schedule-item";
+
+    const body = document.createElement("div");
+    body.className = "schedule-item-body";
+    body.style.minWidth = "0";
+    body.style.flex = "1";
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "schedule-title";
+    titleEl.textContent = sc.title || sc.message || "Zamanlanmış Görev";
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "schedule-meta";
+    const status = sc.status || "pending";
+    const interval = sc.interval_sec ? `her ${sc.interval_sec}sn` : (sc.delay_sec ? `${sc.delay_sec}sn` : "");
+    metaEl.textContent = interval ? `${status} · ${interval}` : status;
+
+    body.appendChild(titleEl);
+    body.appendChild(metaEl);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "schedule-delete-btn";
+    delBtn.title = "Zamanlayıcıyı Sil";
+    delBtn.setAttribute("aria-label", "Zamanlayıcıyı Sil");
+    delBtn.innerHTML = "&#10005;";
+    delBtn.addEventListener("click", () => deleteSchedule(schedId));
+
+    item.appendChild(body);
+    item.appendChild(delBtn);
+    container.appendChild(item);
+  });
+}
+
+async function addSchedule() {
+  const titleInput = document.getElementById("schedule-title-input");
+  const delayInput = document.getElementById("schedule-delay-input");
+  const title = (titleInput ? titleInput.value : "").trim();
+  const rawDelay = delayInput ? Number(delayInput.value) : 60;
+  const delaySec = Number.isFinite(rawDelay) && rawDelay > 0 ? Math.max(5, Math.round(rawDelay)) : 60;
+
+  if (!title) {
+    showToast("Lütfen görev başlığı girin", "warn");
+    return;
+  }
+
+  try {
+    const res = await fetch("/api/schedules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title,
+        message: title,
+        action_type: "notification",
+        delay_sec: delaySec
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (titleInput) titleInput.value = "";
+    await loadSchedules();
+    showToast(`Zamanlayıcı eklendi (${delaySec} sn)`, "success");
+    appendKernelLog("KAM-SCHED", `Görev zamanlandı: ${title} (${delaySec} sn)`, "jit");
+  } catch (err) {
+    showToast(`Zamanlayıcı eklenemedi: ${err.message || "hata"}`, "error");
+  }
+}
+
+async function deleteSchedule(schedId) {
+  if (schedId === undefined || schedId === null || schedId === "") return;
+  try {
+    const res = await fetch(`/api/schedules/${encodeURIComponent(schedId)}`, {
+      method: "DELETE"
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    await loadSchedules();
+    showToast("Zamanlayıcı silindi", "info");
+  } catch (err) {
+    showToast("Zamanlayıcı silinemedi", "error");
   }
 }

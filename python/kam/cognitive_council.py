@@ -366,6 +366,131 @@ class CognitiveCouncilRouter:
             ],
         }
 
+    @classmethod
+    def recommend_model_for_hardware(
+        cls,
+        vram_gb: float,
+        ram_gb: float,
+    ) -> Dict[str, Any]:
+        """
+        GPU VRAM (GB) ve sistem RAM (GB) kapasitesine göre en uygun yerel KAM modelini,
+        bağlam penceresini (num_ctx) ve GPU katman dağıtımını önerir.
+        Örn: RTX 5060 8 GB VRAM + 64 GB RAM -> kam:apex + 16384 ctx.
+        """
+        vram = max(0.0, float(vram_gb))
+        ram = max(0.0, float(ram_gb))
+
+        if vram >= 16.0 and ram >= 32.0:
+            return {
+                "recommended_model": "kam:apex",
+                "num_ctx": 32768,
+                "num_gpu": 99,
+                "kv_cache_quant": "f16",
+                "tier": "WORKSTATION_ULTRA",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": "kam:1.5b",
+                "secondary_models": ["kam:council", "kam:coder", "kam:r1", "kam:7b"],
+                "reason": "Yüksek VRAM (>=16 GB) ve geniş sistem belleğiyle tam 32K bağlamlı Apex/Kurul yürütmesi.",
+            }
+
+        if vram >= 8.0 and ram >= 16.0:
+            return {
+                "recommended_model": "kam:apex",
+                "num_ctx": 16384,
+                "num_gpu": 99,
+                "kv_cache_quant": "q8_0",
+                "tier": "APEX_GPU_8GB",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": "kam:1.5b",
+                "secondary_models": ["kam:council", "kam:7b", "kam:coder", "kam:r1"],
+                "reason": "8 GB+ VRAM (örn. RTX 5060) üzerinde %100 GPU hızlandırmalı 16K bağlamlı kam:apex optimumdur.",
+            }
+
+        if vram >= 6.0 and ram >= 8.0:
+            return {
+                "recommended_model": "kam:7b",
+                "num_ctx": 8192,
+                "num_gpu": 99,
+                "kv_cache_quant": "q4_0",
+                "tier": "TACTICAL_GPU_6GB",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": "kam:1.5b",
+                "secondary_models": ["kam:coder", "kam:r1", "kam:1.5b"],
+                "reason": "6 GB VRAM zarfında 4-bit KV-Cache ile kararlı 8K bağlamlı kam:7b seçildi.",
+            }
+
+        if vram >= 4.0 and ram >= 16.0:
+            return {
+                "recommended_model": "kam:7b",
+                "num_ctx": 8192,
+                "num_gpu": 24,
+                "kv_cache_quant": "q4_0",
+                "tier": "HYBRID_GPU_4GB",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": "kam:1.5b",
+                "secondary_models": ["kam:1.5b", "kam:r1-nano"],
+                "reason": "4 GB VRAM + 16 GB+ RAM ile hibrit GPU/CPU katman paylaşımı (kam:7b, 8K ctx).",
+            }
+
+        if vram >= 4.0:
+            return {
+                "recommended_model": "kam:1.5b",
+                "num_ctx": 4096,
+                "num_gpu": 99,
+                "kv_cache_quant": "q4_0",
+                "tier": "EDGE_GPU_4GB",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": None,
+                "secondary_models": ["kam:r1-nano"],
+                "reason": "Kısıtlı sistem RAM'i nedeniyle 4 GB VRAM'e tam sığan yüksek hızlı kam:1.5b seçildi.",
+            }
+
+        if ram >= 16.0:
+            return {
+                "recommended_model": "kam:7b",
+                "num_ctx": 8192,
+                "num_gpu": 0,
+                "kv_cache_quant": "q4_0",
+                "tier": "CPU_HIGH_RAM",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": "kam:1.5b",
+                "secondary_models": ["kam:1.5b", "kam:r1-nano"],
+                "reason": "Harici GPU olmadan 16 GB+ sistem RAM'inde CPU tabanlı 8K bağlamlı kam:7b yürütmesi.",
+            }
+
+        if ram >= 4.0:
+            return {
+                "recommended_model": "kam:1.5b",
+                "num_ctx": 4096,
+                "num_gpu": 99 if vram >= 2.0 else 0,
+                "kv_cache_quant": "q4_0",
+                "tier": "EDGE_CONSTRAINED",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": None,
+                "secondary_models": ["kam:r1-nano"],
+                "reason": "Kısıtlı donanım zarfı (4-15 GB RAM) için 4K bağlamlı mikro-uç model kam:1.5b seçildi.",
+            }
+
+        return {
+            "recommended_model": "kam:1.5b",
+            "num_ctx": 2048,
+            "num_gpu": 0,
+            "kv_cache_quant": "q4_0",
+            "tier": "ULTRA_CONSTRAINED_MICRO",
+            "vram_gb": vram,
+            "ram_gb": ram,
+            "speculative_draft_model": None,
+            "secondary_models": ["kam:r1-nano"],
+            "reason": "Ultra kısıtlı (<4 GB RAM) uç donanım için 2K bağlamlı en hafif profil (kam:1.5b).",
+        }
+
     def synthesize_council_verdict(
         self,
         crisis_hint: str = "SDR",

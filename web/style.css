@@ -864,9 +864,9 @@ body {
 
 .drawer-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  padding: 8px 20px;
-  gap: 6px;
+  grid-template-columns: repeat(4, 1fr);
+  padding: 8px 16px;
+  gap: 5px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -874,11 +874,14 @@ body {
   background: transparent;
   border: 1px solid transparent;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
-  padding: 6px 8px;
+  padding: 6px 4px;
   border-radius: 6px;
   cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
 }
 .drawer-tab:hover:not(.active) {
@@ -1262,12 +1265,13 @@ body {
   50% { box-shadow: 0 0 0 5px rgba(244, 63, 94, 0); }
 }
 
-/* Per-message subtle TTS read-aloud */
+/* Per-message subtle action bar (Kopyala, Yeniden Üret, Sesli Oku, Hız) */
 .msg-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-top: 8px;
+  margin-top: 10px;
   opacity: 0.55;
   transition: opacity 0.18s ease;
 }
@@ -1276,6 +1280,8 @@ body {
   opacity: 1;
 }
 
+.msg-copy-btn,
+.msg-regen-btn,
 .msg-tts-btn {
   display: inline-flex;
   align-items: center;
@@ -1288,17 +1294,194 @@ body {
   font-family: var(--font-mono);
   font-size: 10.5px;
   cursor: pointer;
-  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
+  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease, transform 0.12s ease;
 }
+.msg-copy-btn:hover,
+.msg-regen-btn:hover,
 .msg-tts-btn:hover {
   color: var(--text-main);
   border-color: var(--border-medium);
   background: rgba(255, 255, 255, 0.04);
 }
+.msg-copy-btn:active,
+.msg-regen-btn:active,
+.msg-tts-btn:active {
+  transform: scale(0.96);
+}
 .msg-tts-btn.speaking {
   color: var(--cyan-glow);
   border-color: rgba(56, 189, 248, 0.4);
   background: rgba(56, 189, 248, 0.1);
+}
+
+.msg-meta-speed {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-faint);
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border-subtle);
+  user-select: none;
+}
+
+/* ==========================================================================
+   OTURUM ARAMA, UZUN SÜRELİ HAFIZA & OTONOM ZAMANLAYICI (v3.0)
+   ========================================================================== */
+.sessions-search-wrap {
+  padding: 10px 12px 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.sessions-search-input {
+  width: 100%;
+  padding: 7px 11px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  color: var(--text-main);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+.sessions-search-input::placeholder { color: var(--text-faint); }
+.sessions-search-input:focus {
+  border-color: var(--border-focus);
+  background: rgba(12, 16, 24, 0.9);
+}
+
+.drawer-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.drawer-inline-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  color: var(--text-main);
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.16s ease;
+}
+.drawer-inline-input::placeholder { color: var(--text-faint); }
+.drawer-inline-input:focus { border-color: var(--border-focus); }
+
+.drawer-inline-num {
+  width: 64px;
+  flex-shrink: 0;
+  padding: 7px 8px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-align: center;
+  outline: none;
+  transition: border-color 0.16s ease;
+}
+.drawer-inline-num:focus { border-color: var(--border-focus); }
+
+.drawer-inline-btn {
+  flex-shrink: 0;
+  padding: 7px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border-medium);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-main);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+.drawer-inline-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: var(--border-focus);
+}
+
+.memories-list,
+.schedules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.memory-item,
+.schedule-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+.memory-item:hover,
+.schedule-item:hover {
+  border-color: var(--border-medium);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.memory-text,
+.schedule-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-main);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.memory-meta,
+.schedule-meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+
+.memory-delete-btn,
+.schedule-delete-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.55;
+  transition: opacity 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+.memory-item:hover .memory-delete-btn,
+.schedule-item:hover .schedule-delete-btn {
+  opacity: 1;
+}
+.memory-delete-btn:hover,
+.schedule-delete-btn:hover {
+  color: var(--crimson-glow);
+  background: rgba(244, 63, 94, 0.14);
+}
+
+.drawer-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-faint);
+  border: 1px dashed var(--border-subtle);
+  border-radius: 8px;
 }
 
 /* ==========================================================================

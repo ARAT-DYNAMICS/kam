@@ -398,6 +398,9 @@ class KamDesktopWindow(QMainWindow):
         self.shortcut_stop_stream = QShortcut(QKeySequence("Escape"), self)
         self.shortcut_stop_stream.activated.connect(self._stop_stream)
 
+        self.shortcut_export_chat = QShortcut(QKeySequence("Ctrl+E"), self)
+        self.shortcut_export_chat.activated.connect(self._export_chat_markdown)
+
     def closeEvent(self, event):
         if hasattr(self, "timer") and self.timer is not None:
             self.timer.stop()
@@ -784,6 +787,11 @@ class KamDesktopWindow(QMainWindow):
         self.btn_toggle_hud.clicked.connect(self._toggle_side_panels)
         h_layout.addWidget(self.btn_toggle_hud)
 
+        self.btn_export = QPushButton("DIŞA AKTAR")
+        self.btn_export.setToolTip("Sohbeti Dışa Aktar (.md) (Ctrl+E)")
+        self.btn_export.clicked.connect(self._export_chat_markdown)
+        h_layout.addWidget(self.btn_export)
+
         btn_clear = QPushButton("YENİ SOHBET")
         btn_clear.setToolTip("Sohbeti Temizle (Ctrl+L)")
         btn_clear.clicked.connect(self._clear_chat)
@@ -1101,7 +1109,7 @@ class KamDesktopWindow(QMainWindow):
         sb_layout.addWidget(self.lbl_hw_gpu)
         sb_layout.addStretch()
 
-        lbl_shortcuts_hint = QLabel("Ctrl+L Yeni Sohbet  ·  Ctrl+Shift+S Sistem Paneli  ·  Dosya Sürükle-Bırak")
+        lbl_shortcuts_hint = QLabel("Ctrl+L Yeni Sohbet  ·  Ctrl+E Dışa Aktar (.md)  ·  Ctrl+Shift+S Sistem Paneli  ·  Dosya Sürükle-Bırak")
         lbl_shortcuts_hint.setObjectName("HwHintLabel")
         sb_layout.addWidget(lbl_shortcuts_hint)
 
@@ -1445,25 +1453,70 @@ class KamDesktopWindow(QMainWindow):
             abs_path = f_info["path"]
             name = f_info["name"]
             display_names.append(name)
-            preview = ""
-            try:
-                with open(abs_path, "rb") as fp:
-                    raw_bytes = fp.read(12288)
-                if b"\x00" in raw_bytes:
-                    preview = f"[İkili dosya — boyut: {f_info['size']:,} bayt]"
-                else:
-                    preview = raw_bytes.decode("utf-8", errors="replace")
-                    if f_info["size"] > 12288:
-                        preview += "\n... [İÇERİK ÖZETLENDİ]"
-            except Exception as exc:
-                preview = f"[Dosya okunamadı: {exc}]"
-            context_blocks.append(f"[EKLİ DOSYA: {abs_path}]\n{preview}\n[/EKLİ DOSYA]")
+            # Diskte var olan gerçek dosyaları real_llm.py doğrudan okuyacağı için
+            # tam içeriği tekrar gömmeden yalnızca temiz [EKLİ DOSYA: <yol>] işareti geç.
+            if os.path.isfile(abs_path):
+                context_blocks.append(f"[EKLİ DOSYA: {abs_path}]")
+            else:
+                inline_preview = f_info.get("preview") or f"[Sanal dosya — boyut: {f_info.get('size', 0):,} bayt]"
+                context_blocks.append(f"[EKLİ DOSYA: {abs_path}]\n{inline_preview}\n[/EKLİ DOSYA]")
 
-        llm_prompt = "\n\n".join(context_blocks) + "\n\n" + prompt
+        llm_prompt = "\n".join(context_blocks) + "\n\n" + prompt
         display_prompt = f"{prompt}\n📎 Ekli Dosya: {', '.join(display_names)}"
         self.attached_files = []
         self._refresh_attached_bar()
         return llm_prompt, display_prompt
+
+    def format_chat_as_markdown(self) -> str:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        model = getattr(self.llm_client, "current_model", "kam:apex")
+        lines = [
+            "# KAM Masaüstü Sohbet Kaydı",
+            "",
+            f"- **Tarih:** {ts}",
+            f"- **Aktif Zihin:** `{model}`",
+            "",
+            "---",
+            "",
+        ]
+        role_titles = {
+            "user": "## Komutan",
+            "assistant": "## KAM",
+            "crisis": "## Otonom Kriz Müdahalesi",
+        }
+        exported_any = False
+        for role, content in self.chat_blocks:
+            if role == "system":
+                continue
+            exported_any = True
+            lines.append(role_titles.get(role, f"## {role.upper()}"))
+            lines.append("")
+            lines.append(str(content).strip())
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+        if not exported_any:
+            lines.append("_Henüz dışa aktarılacak diyalog mesajı yok._")
+            lines.append("")
+        return "\n".join(lines)
+
+    def _export_chat_markdown(self):
+        default_name = f"kam_sohbet_{time.strftime('%Y%m%d_%H%M%S')}.md"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Sohbeti Dışa Aktar (.md)",
+            os.path.join(os.getcwd(), default_name),
+            "Markdown (*.md);;Tüm Dosyalar (*.*)",
+        )
+        if not file_path:
+            return
+        try:
+            md_content = self.format_chat_as_markdown()
+            with open(file_path, "w", encoding="utf-8") as fp:
+                fp.write(md_content)
+            self._log_kernel(f"[KAM-CORE]   [EXPORT] Sohbet Markdown olarak kaydedildi: {file_path}")
+        except Exception as exc:
+            self._log_kernel(f"[KAM-CORE]   [ERROR]  Sohbet dışa aktarılamadı: {exc}")
 
     def _poll_host_stats(self):
         if self._hw_worker is not None and self._hw_worker.isRunning():

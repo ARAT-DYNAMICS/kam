@@ -49,7 +49,10 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")
 _DATA_DIR = os.path.join(_REPO_ROOT, "data")
 _DEFAULT_SESSIONS_FILE = os.path.join(_DATA_DIR, "kam_sessions.json")
 _DEFAULT_UPLOADS_DIR = os.path.join(_DATA_DIR, "uploads")
+_DEFAULT_MEMORY_FILE = os.path.join(_DATA_DIR, "kam_episodic_memory.json")
+_DEFAULT_SCHEDULES_FILE = os.path.join(_DATA_DIR, "kam_schedules.json")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_VALID_SCHEDULE_ACTIONS = {"notification", "workflow", "command"}
 _WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),
@@ -410,13 +413,146 @@ class _HostStatsCache:
         return snapshot
 
 
+def _atomic_write_json(path: str, payload):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _normalize_memory_record(raw, fallback_idx: int = 1) -> dict:
+    if not isinstance(raw, dict):
+        return {
+            "id": str(fallback_idx),
+            "text": str(raw).strip(),
+            "category": "user_fact",
+            "timestamp": "",
+        }
+    mem_id = raw.get("id")
+    if mem_id is None or str(mem_id).strip() == "":
+        mem_id = str(fallback_idx)
+    else:
+        mem_id = str(mem_id)
+    text_val = raw.get("text")
+    if text_val is None:
+        text_val = raw.get("note", "")
+    return {
+        "id": mem_id,
+        "text": str(text_val or "").strip(),
+        "category": str(raw.get("category") or "user_fact").strip(),
+        "timestamp": str(raw.get("timestamp") or ""),
+    }
+
+
+class _FallbackScheduleStore:
+    """Thread-safe JSON-backed fallback scheduler store if agent.scheduler is unavailable."""
+
+    def __init__(self, storage_path: str = _DEFAULT_SCHEDULES_FILE):
+        self._path = storage_path
+        self._lock = threading.RLock()
+        self._tasks = []
+        self._load()
+
+    def _load(self):
+        with self._lock:
+            if not os.path.exists(self._path):
+                self._tasks = []
+                return
+            try:
+                with open(self._path, "r", encoding="utf-8") as fh:
+                    raw = fh.read().strip()
+                if not raw:
+                    self._tasks = []
+                    return
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    self._tasks = [t for t in data if isinstance(t, dict)]
+                elif isinstance(data, dict) and isinstance(data.get("tasks"), list):
+                    self._tasks = [t for t in data["tasks"] if isinstance(t, dict)]
+                else:
+                    self._tasks = []
+            except Exception:
+                self._tasks = []
+
+    def _save_locked(self):
+        try:
+            _atomic_write_json(self._path, self._tasks)
+        except Exception:
+            pass
+
+    def list_tasks(self) -> list:
+        with self._lock:
+            return copy.deepcopy(self._tasks)
+
+    def add_task(
+        self,
+        title: str,
+        action_type: str = "notification",
+        payload: dict = None,
+        interval_sec=None,
+        delay_sec=None,
+    ) -> dict:
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("'title' must be a non-empty string")
+        if action_type not in _VALID_SCHEDULE_ACTIONS:
+            raise ValueError(f"'action_type' must be one of {sorted(_VALID_SCHEDULE_ACTIONS)}")
+        if interval_sec is not None and (isinstance(interval_sec, bool) or float(interval_sec) < 1):
+            raise ValueError("'interval_sec' must be >= 1")
+        if delay_sec is not None and (isinstance(delay_sec, bool) or float(delay_sec) < 1):
+            raise ValueError("'delay_sec' must be >= 1")
+
+        now_ts = time.time()
+        offset = float(delay_sec) if delay_sec is not None else (float(interval_sec) if interval_sec is not None else 60.0)
+        task = {
+            "id": f"sched_{uuid.uuid4().hex[:10]}",
+            "title": title.strip()[:200],
+            "action_type": action_type,
+            "payload": copy.deepcopy(payload) if isinstance(payload, dict) else {},
+            "interval_sec": float(interval_sec) if interval_sec is not None else None,
+            "delay_sec": float(delay_sec) if delay_sec is not None else None,
+            "status": "scheduled",
+            "created_at": _utc_now_iso(),
+            "next_run_at": datetime.fromtimestamp(now_ts + offset, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "last_run_at": None,
+            "run_count": 0,
+        }
+        with self._lock:
+            self._tasks.append(task)
+            self._save_locked()
+            return copy.deepcopy(task)
+
+    def delete_task(self, task_id: str) -> bool:
+        with self._lock:
+            before = len(self._tasks)
+            self._tasks = [t for t in self._tasks if str(t.get("id")) != str(task_id)]
+            if len(self._tasks) == before:
+                return False
+            self._save_locked()
+            return True
+
+
 class KamWebHandler(SimpleHTTPRequestHandler):
     engine = None
     model = None
     llm_client = None
     session_store = None
     uploads_dir = _DEFAULT_UPLOADS_DIR
+    memory_file = _DEFAULT_MEMORY_FILE
+    _fallback_scheduler = None
     _init_lock = threading.Lock()
+    _memory_lock = threading.RLock()
+    _schedule_lock = threading.RLock()
     _host_stats = _HostStatsCache()
 
     def __init__(self, *args, **kwargs):
@@ -778,7 +914,141 @@ class KamWebHandler(SimpleHTTPRequestHandler):
             })
             return
 
+        elif route == "/api/memories":
+            items = self._list_memories()
+            self._send_json({"total": len(items), "memories": items})
+            return
+
+        elif route == "/api/schedules":
+            tasks = self._list_schedules()
+            self._send_json({"total": len(tasks), "schedules": tasks})
+            return
+
         super().do_GET()
+
+    def _get_memory_file_path(self) -> str:
+        agent = getattr(KamWebHandler.llm_client, "agent", None)
+        for attr in ("memory_path", "memory_file"):
+            agent_path = getattr(agent, attr, None)
+            if isinstance(agent_path, str) and agent_path.strip():
+                return agent_path
+        return KamWebHandler.memory_file
+
+    def _list_memories(self) -> list:
+        with KamWebHandler._memory_lock:
+            agent = getattr(KamWebHandler.llm_client, "agent", None)
+            raw_list = None
+            if agent is not None and isinstance(getattr(agent, "episodic_memory", None), list):
+                raw_list = list(agent.episodic_memory)
+            if not raw_list:
+                mem_path = self._get_memory_file_path()
+                if os.path.exists(mem_path):
+                    try:
+                        with open(mem_path, "r", encoding="utf-8") as fh:
+                            txt = fh.read().strip()
+                        if txt:
+                            loaded = json.loads(txt)
+                            if isinstance(loaded, list):
+                                raw_list = loaded
+                    except Exception:
+                        raw_list = []
+            if not raw_list:
+                return []
+            return [_normalize_memory_record(item, idx) for idx, item in enumerate(raw_list, start=1)]
+
+    def _add_memory(self, text: str, category: str = "user_fact") -> dict:
+        with KamWebHandler._memory_lock:
+            agent = getattr(KamWebHandler.llm_client, "agent", None)
+            if agent is not None and hasattr(agent, "add_memory"):
+                created = agent.add_memory(text, category=category)
+                return _normalize_memory_record(created)
+
+            # Safe thread-safe fallback persisted atomically
+            mem_path = self._get_memory_file_path()
+            if agent is not None and isinstance(getattr(agent, "episodic_memory", None), list):
+                store_list = agent.episodic_memory
+            else:
+                store_list = []
+                if os.path.exists(mem_path):
+                    try:
+                        with open(mem_path, "r", encoding="utf-8") as fh:
+                            txt = fh.read().strip()
+                        if txt:
+                            loaded = json.loads(txt)
+                            if isinstance(loaded, list):
+                                store_list = loaded
+                    except Exception:
+                        store_list = []
+
+            entry = {
+                "id": f"mem_{uuid.uuid4().hex[:10]}",
+                "text": text,
+                "note": text,
+                "category": category,
+                "timestamp": _utc_now_iso(),
+            }
+            store_list.append(entry)
+            try:
+                _atomic_write_json(mem_path, store_list)
+            except Exception:
+                pass
+            return _normalize_memory_record(entry)
+
+    def _delete_memory(self, mem_id: str) -> bool:
+        with KamWebHandler._memory_lock:
+            agent = getattr(KamWebHandler.llm_client, "agent", None)
+            if agent is not None and hasattr(agent, "delete_memory"):
+                if agent.delete_memory(mem_id):
+                    return True
+                if mem_id.isdigit() and agent.delete_memory(int(mem_id)):
+                    return True
+                return False
+
+            mem_path = self._get_memory_file_path()
+            if agent is not None and isinstance(getattr(agent, "episodic_memory", None), list):
+                store_list = agent.episodic_memory
+            else:
+                store_list = []
+                if os.path.exists(mem_path):
+                    try:
+                        with open(mem_path, "r", encoding="utf-8") as fh:
+                            txt = fh.read().strip()
+                        if txt:
+                            loaded = json.loads(txt)
+                            if isinstance(loaded, list):
+                                store_list = loaded
+                    except Exception:
+                        return False
+
+            before = len(store_list)
+            kept = [item for item in store_list if not (isinstance(item, dict) and str(item.get("id")) == str(mem_id))]
+            if len(kept) == before:
+                return False
+            if agent is not None and isinstance(getattr(agent, "episodic_memory", None), list):
+                agent.episodic_memory[:] = kept
+            try:
+                _atomic_write_json(mem_path, kept)
+            except Exception:
+                pass
+            return True
+
+    def _get_scheduler(self):
+        agent = getattr(KamWebHandler.llm_client, "agent", None)
+        sched = getattr(agent, "scheduler", None)
+        if sched is not None:
+            return sched
+        with KamWebHandler._schedule_lock:
+            if KamWebHandler._fallback_scheduler is None:
+                KamWebHandler._fallback_scheduler = _FallbackScheduleStore(_DEFAULT_SCHEDULES_FILE)
+            return KamWebHandler._fallback_scheduler
+
+    def _list_schedules(self) -> list:
+        try:
+            sched = self._get_scheduler()
+            tasks = sched.list_tasks()
+            return tasks if isinstance(tasks, list) else []
+        except Exception:
+            return []
 
     def do_DELETE(self):
         route = urlsplit(self.path).path
@@ -794,6 +1064,32 @@ class KamWebHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": "Session not found"}, status=404)
                 return
             self._send_json(res)
+            return
+
+        if route.startswith("/api/memories/"):
+            mem_id = route[len("/api/memories/"):].strip("/")
+            if not _SESSION_ID_RE.match(mem_id):
+                self._send_json({"error": "Invalid memory id"}, status=400)
+                return
+            if not self._delete_memory(mem_id):
+                self._send_json({"error": "Memory not found"}, status=404)
+                return
+            self._send_json({"status": "ok", "deleted_id": mem_id})
+            return
+
+        if route.startswith("/api/schedules/"):
+            sched_id = route[len("/api/schedules/"):].strip("/")
+            if not _SESSION_ID_RE.match(sched_id):
+                self._send_json({"error": "Invalid schedule id"}, status=400)
+                return
+            try:
+                deleted = bool(self._get_scheduler().delete_task(sched_id))
+            except Exception:
+                deleted = False
+            if not deleted:
+                self._send_json({"error": "Schedule not found"}, status=404)
+                return
+            self._send_json({"status": "ok", "deleted_id": sched_id})
             return
 
         self._send_json({"error": "Not Found"}, status=404)
@@ -1049,6 +1345,98 @@ class KamWebHandler(SimpleHTTPRequestHandler):
                 return
             result = self._run_builtin_workflow(wf_id)
             self._send_json(result)
+            return
+
+        elif route == "/api/memories":
+            raw_text = body.get("text") if "text" in body else body.get("note")
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                self._send_json({"error": "'text' must be a non-empty string"}, status=400)
+                return
+            text = raw_text.strip()
+            if len(text) > 4000:
+                self._send_json({"error": "'text' exceeds 4000 character limit"}, status=400)
+                return
+            raw_cat = body.get("category", "user_fact")
+            if raw_cat is None:
+                raw_cat = "user_fact"
+            if not isinstance(raw_cat, str) or not raw_cat.strip() or len(raw_cat.strip()) > 64:
+                self._send_json({"error": "'category' must be a valid string (1-64 chars)"}, status=400)
+                return
+            created = self._add_memory(text, category=raw_cat.strip())
+            self._send_json({"status": "ok", "memory": created, **created})
+            return
+
+        elif route == "/api/schedules":
+            raw_title = body.get("title")
+            if not isinstance(raw_title, str) or not raw_title.strip():
+                self._send_json({"error": "'title' must be a non-empty string"}, status=400)
+                return
+            title = raw_title.strip()
+            if len(title) > 200:
+                self._send_json({"error": "'title' exceeds 200 character limit"}, status=400)
+                return
+
+            action_type = body.get("action_type", "notification")
+            if action_type is None:
+                action_type = "notification"
+            if not isinstance(action_type, str) or action_type.strip() not in _VALID_SCHEDULE_ACTIONS:
+                self._send_json(
+                    {"error": f"'action_type' must be one of {sorted(_VALID_SCHEDULE_ACTIONS)}"},
+                    status=400,
+                )
+                return
+            action_type = action_type.strip()
+
+            raw_message = body.get("message")
+            if raw_message is not None and not isinstance(raw_message, str):
+                self._send_json({"error": "'message' must be a string"}, status=400)
+                return
+
+            delay_sec = body.get("delay_sec")
+            interval_sec = body.get("interval_sec")
+
+            def _parse_pos_num(val, field_name):
+                if val is None or val == "":
+                    return None
+                if isinstance(val, bool):
+                    raise ValueError(f"'{field_name}' must be a number >= 1")
+                num = float(val)
+                if num < 1:
+                    raise ValueError(f"'{field_name}' must be >= 1")
+                return num
+
+            try:
+                delay_val = _parse_pos_num(delay_sec, "delay_sec")
+                interval_val = _parse_pos_num(interval_sec, "interval_sec")
+            except (ValueError, TypeError) as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if delay_val is None and interval_val is None:
+                delay_val = 60.0
+
+            payload = copy.deepcopy(body.get("payload")) if isinstance(body.get("payload"), dict) else {}
+            if raw_message is not None:
+                payload["message"] = raw_message.strip()
+            elif "message" not in payload:
+                payload["message"] = title
+
+            try:
+                created = self._get_scheduler().add_task(
+                    title=title,
+                    action_type=action_type,
+                    payload=payload,
+                    interval_sec=interval_val,
+                    delay_sec=delay_val,
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            except Exception as exc:
+                self._send_json({"error": f"Failed to create schedule: {exc}"}, status=500)
+                return
+
+            self._send_json({"status": "ok", "schedule": created, **created})
             return
 
         elif route == "/api/config":

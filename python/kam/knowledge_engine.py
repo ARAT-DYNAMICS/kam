@@ -2,6 +2,7 @@ import math
 import os
 import json
 import re
+import threading
 from typing import Optional, Dict, Any, List, Set
 
 
@@ -77,6 +78,7 @@ class LocalKnowledgeEngine:
         if not dataset_path:
             dataset_path = os.path.join(os.path.dirname(__file__), "..", "..", "data", "turkish_knowledge_dataset.json")
         self.dataset_path = dataset_path
+        self._lock = threading.RLock()
         self.knowledge_base: List[Dict[str, Any]] = []
         self._indexed_entries: List[Dict[str, Any]] = []
         self._idf: Dict[str, float] = {}
@@ -84,35 +86,94 @@ class LocalKnowledgeEngine:
         self.load_dataset()
 
     def load_dataset(self):
-        self.knowledge_base = []
-        data_dir = os.path.dirname(self.dataset_path)
-        target_files = [
-            self.dataset_path,
-            os.path.join(data_dir, "kam_lore_dataset.json"),
-            os.path.join(data_dir, "kam_master_dataset.json"),
-            os.path.join(data_dir, "kam_turkish_intelligence_corpus.json"),
-        ]
-
-        for path in target_files:
-            if os.path.exists(path):
-                try:
-                    with open(path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        self.knowledge_base.extend(data.get("entries", []))
-                except Exception:
-                    pass
-
-        if not self.knowledge_base:
-            # Fallback yerleşik bilgiler
-            self.knowledge_base = [
-                {
-                    "keywords": ["türkiye", "başkent", "ankara", "tr", "turkiye"],
-                    "question": "Türkiye'nin başkenti neresidir?",
-                    "answer": "Türkiye Cumhuriyeti'nin başkenti Ankara'dır.",
-                }
+        with self._lock:
+            self.knowledge_base = []
+            data_dir = os.path.dirname(self.dataset_path)
+            target_files = [
+                self.dataset_path,
+                os.path.join(data_dir, "kam_lore_dataset.json"),
+                os.path.join(data_dir, "kam_master_dataset.json"),
+                os.path.join(data_dir, "kam_turkish_intelligence_corpus.json"),
             ]
 
-        self._rebuild_index()
+            for path in target_files:
+                if os.path.exists(path):
+                    try:
+                        with open(path, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                            self.knowledge_base.extend(data.get("entries", []))
+                    except Exception:
+                        pass
+
+            if not self.knowledge_base:
+                # Fallback yerleşik bilgiler
+                self.knowledge_base = [
+                    {
+                        "keywords": ["türkiye", "başkent", "ankara", "tr", "turkiye"],
+                        "question": "Türkiye'nin başkenti neresidir?",
+                        "answer": "Türkiye Cumhuriyeti'nin başkenti Ankara'dır.",
+                    }
+                ]
+
+            self._rebuild_index()
+
+    def add_runtime_fact(
+        self,
+        key: str,
+        content: str,
+        keywords: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Çalışma zamanında öğrenilen yeni bir bilgiyi belleğe ekler (veya aynı anahtar varsa günceller)
+        ve BM25/IDF indeksini yeniden başlatma gerekmeden anında yeniden oluşturur.
+        """
+        if not isinstance(key, str) or not isinstance(content, str):
+            return {"status": "error", "error": "key and content must be strings"}
+        clean_key = key.strip()
+        clean_content = content.strip()
+        if not clean_key or not clean_content:
+            return {"status": "error", "error": "key and content must be non-empty"}
+
+        norm_key = self.normalize(clean_key)
+        if not norm_key:
+            return {"status": "error", "error": "key contains no indexable tokens"}
+
+        derived_keywords: List[str] = [clean_key]
+        for tok in norm_key.split():
+            if tok not in self._GENERIC_WORDS and len(tok) >= 2 and tok not in derived_keywords:
+                derived_keywords.append(tok)
+        if keywords:
+            for kw in keywords:
+                if isinstance(kw, str) and kw.strip() and kw.strip() not in derived_keywords:
+                    derived_keywords.append(kw.strip())
+
+        new_entry: Dict[str, Any] = {
+            "runtime_key": norm_key,
+            "keywords": derived_keywords,
+            "question": clean_key,
+            "answer": clean_content,
+        }
+
+        with self._lock:
+            updated = False
+            for idx, existing in enumerate(self.knowledge_base):
+                if existing.get("runtime_key") == norm_key:
+                    self.knowledge_base[idx] = new_entry
+                    updated = True
+                    break
+            if not updated:
+                self.knowledge_base.append(new_entry)
+            self._rebuild_index()
+            total = len(self.knowledge_base)
+
+        return {
+            "status": "ok",
+            "updated": updated,
+            "key": clean_key,
+            "normalized_key": norm_key,
+            "keywords": derived_keywords,
+            "total_entries": total,
+        }
 
     def _rebuild_index(self):
         self._indexed_entries = []
@@ -160,14 +221,15 @@ class LocalKnowledgeEngine:
         norm = self.normalize(term)
         if not norm:
             return 0.0
-        n_docs = max(1, len(self._indexed_entries))
-        default_idf = math.log(1.0 + (n_docs + 0.5) / 1.5)
-        if " " in norm:
-            toks = [t for t in norm.split() if t not in self._GENERIC_WORDS]
-            if not toks:
-                return 0.0
-            return sum(self._idf.get(t, default_idf) for t in toks) / float(len(toks))
-        return self._idf.get(norm, default_idf)
+        with self._lock:
+            n_docs = max(1, len(self._indexed_entries))
+            default_idf = math.log(1.0 + (n_docs + 0.5) / 1.5)
+            if " " in norm:
+                toks = [t for t in norm.split() if t not in self._GENERIC_WORDS]
+                if not toks:
+                    return 0.0
+                return sum(self._idf.get(t, default_idf) for t in toks) / float(len(toks))
+            return self._idf.get(norm, default_idf)
 
     def _bm25_term_weight(self, tok: str, tf_map: Dict[str, float], doc_len: int) -> float:
         tf = tf_map.get(tok, 1.0)
@@ -238,7 +300,10 @@ class LocalKnowledgeEngine:
         ranked: List[Dict[str, Any]] = []
         denom = max(1.0, min(float(len(content_words)), 6.0))
 
-        for item in self._indexed_entries:
+        with self._lock:
+            indexed_snapshot = list(self._indexed_entries)
+
+        for item in indexed_snapshot:
             entry = item["entry"]
             keywords = item["keywords"]
             q_words = item["question_words"]

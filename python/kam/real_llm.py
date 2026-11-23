@@ -79,6 +79,10 @@ class UniversalLLMClient:
         r"^(?:merhaba|selam|selamlar|kam|komutan|lütfen|lutfen|hey|hi|hello|please)\b[\s,.:;!\-]*",
         re.IGNORECASE,
     )
+    _EXPLICIT_MEMORY_RE = re.compile(
+        r"^\s*(?:hatırla|hatirla|unutma|hafızana\s+kaydet|hafizana\s+kaydet|remember)\s*:\s*(.+)$",
+        re.IGNORECASE | re.DOTALL,
+    )
     _EPISODIC_STOPWORDS = frozenset({
         "bir", "bu", "şu", "su", "ve", "ile", "için", "icin", "gibi", "daha", "çok", "cok",
         "ama", "fakat", "veya", "ya", "da", "de", "ki", "mi", "mı", "mu", "mü", "ne", "nedir",
@@ -115,6 +119,16 @@ class UniversalLLMClient:
         self._installed_models_cache: List[str] = []
 
         self.conversation_history: List[Dict[str, str]] = []
+        self._last_stream_metrics: Dict[str, Any] = {
+            "model": self._current_model,
+            "backend": "unknown",
+            "elapsed_ms": 0.0,
+            "approx_tokens": 0,
+            "chunks": 0,
+            "tokens_per_sec": 0.0,
+            "aborted": False,
+            "timestamp": "",
+        }
         self.active_backend = (
             "ollama"
             if self.check_ollama_alive()
@@ -622,6 +636,76 @@ class UniversalLLMClient:
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in scored[:top_k]]
 
+    def _capture_explicit_memory(self, user_prompt: str) -> Optional[str]:
+        """
+        Kullanıcı açıkça "hatırla: ...", "unutma: ...", "hafızana kaydet: ..." veya "remember: ..."
+        yazdığında ilgili gerçeği tekilleştirerek (deduplicated) ve atomik olarak epizodik belleğe mühürler.
+        Eşleşirse `🧠 [HAFIZAYA MÜHÜRLENDİ]: ...` onay notu döndürür; aksi hâlde None.
+        """
+        if not user_prompt or not isinstance(user_prompt, str):
+            return None
+
+        cleaned = self._ATTACHED_FILE_RE.sub(" ", user_prompt).strip()
+        m = self._EXPLICIT_MEMORY_RE.match(cleaned)
+        if not m:
+            return None
+
+        fact = re.sub(r"\s+", " ", m.group(1)).strip(" \t\r\n\"'")
+        if len(fact) < 2:
+            return None
+        if len(fact) > 500:
+            fact = fact[:497].rstrip() + "..."
+
+        norm_new = self._normalize_for_search(fact)
+        agent = getattr(self, "agent", None)
+        if agent is not None:
+            with self._lock:
+                mem_list = getattr(agent, "episodic_memory", None)
+                if not isinstance(mem_list, list):
+                    mem_list = []
+                    agent.episodic_memory = mem_list
+
+                already_exists = any(
+                    self._normalize_for_search(str(rec.get("note") or rec.get("text") or "")) == norm_new
+                    for rec in mem_list
+                    if isinstance(rec, dict)
+                )
+
+                if not already_exists:
+                    next_id = max(
+                        (int(rec.get("id", 0)) for rec in mem_list if isinstance(rec, dict) and str(rec.get("id", "")).isdigit()),
+                        default=len(mem_list),
+                    ) + 1
+                    entry = {
+                        "id": next_id,
+                        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "category": "user_fact",
+                        "note": fact,
+                    }
+                    mem_list.append(entry)
+                    mem_path = getattr(agent, "memory_path", None)
+                    if mem_path:
+                        try:
+                            parent_dir = os.path.dirname(os.path.abspath(mem_path))
+                            os.makedirs(parent_dir, exist_ok=True)
+                            tmp_path = f"{mem_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+                            with open(tmp_path, "w", encoding="utf-8") as f:
+                                json.dump({"memories": mem_list[-100:]}, f, ensure_ascii=False, indent=2)
+                            os.replace(tmp_path, mem_path)
+                        except Exception:
+                            try:
+                                if "tmp_path" in locals() and os.path.exists(tmp_path):
+                                    os.remove(tmp_path)
+                            except Exception:
+                                pass
+
+        return f"🧠 [HAFIZAYA MÜHÜRLENDİ]: {fact}"
+
+    def get_last_stream_metrics(self) -> Dict[str, Any]:
+        """Son `generate_stream` akışının hafif performans telemetrisini (elapsed_ms, approx_tokens, tokens_per_sec) döndürür."""
+        with self._lock:
+            return dict(self._last_stream_metrics)
+
     def _extract_attached_files_context(self, user_prompt: str) -> Tuple[str, Optional[str]]:
         """
         İstemdeki `[EKLİ DOSYA: <yol>]` etiketlerini güvenle ayrıştırır.
@@ -821,6 +905,35 @@ class UniversalLLMClient:
     # ------------------------------------------------------------------
 
     def generate_stream(self, user_prompt: str, abort_event: Optional[Any] = None):
+        t0 = time.monotonic()
+        yielded_chars = 0
+        chunk_count = 0
+        stream_model = self._current_model
+        stream_backend = self.active_backend
+        try:
+            for token in self._generate_stream_core(user_prompt, abort_event=abort_event):
+                if token:
+                    chunk_count += 1
+                    yielded_chars += len(token)
+                yield token
+        finally:
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            approx_tokens = max(chunk_count, int(yielded_chars / 3.2)) if yielded_chars > 0 else 0
+            elapsed_sec = max(elapsed_ms / 1000.0, 1e-6)
+            tps = round(approx_tokens / elapsed_sec, 1) if approx_tokens > 0 else 0.0
+            with self._lock:
+                self._last_stream_metrics = {
+                    "model": stream_model,
+                    "backend": stream_backend,
+                    "elapsed_ms": elapsed_ms,
+                    "approx_tokens": approx_tokens,
+                    "chunks": chunk_count,
+                    "tokens_per_sec": tps,
+                    "aborted": self._is_aborted(abort_event),
+                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+
+    def _generate_stream_core(self, user_prompt: str, abort_event: Optional[Any] = None):
         if self._is_aborted(abort_event):
             return
 
@@ -828,6 +941,14 @@ class UniversalLLMClient:
         target_model, council_badge = self._resolve_target_model(user_prompt)
         if council_badge:
             yield council_badge + "\n"
+
+        if self._is_aborted(abort_event):
+            return
+
+        # 0.25 Açık Hafıza Kaydı ("hatırla: ...", "unutma: ...", "hafızana kaydet: ...", "remember: ...")
+        mem_badge = self._capture_explicit_memory(user_prompt)
+        if mem_badge:
+            yield mem_badge + "\n\n"
 
         if self._is_aborted(abort_event):
             return
@@ -1183,6 +1304,7 @@ class UniversalLLMClient:
     def generate(self, user_prompt: str) -> str:
         # 0. Bilişsel Kurul Otonom Uzman Yönlendirmesi (Eğer kam:council seçiliyse)
         target_model, council_badge = self._resolve_target_model(user_prompt)
+        mem_badge = self._capture_explicit_memory(user_prompt)
 
         # AŞAMA 1: Manus-Sınıfı Görev Planlayıcı & Refleks Arkı (Doğrudan Bilgisayar İcrası)
         direct_actions = self.agent.detect_and_execute_direct_intent(user_prompt) if self.agent_enabled else []
@@ -1197,7 +1319,8 @@ class UniversalLLMClient:
                 )
             )
         agent_obs_text = "\n".join(agent_badges) if agent_badges else None
-        prefix_block = "\n".join(p for p in (council_badge, agent_obs_text) if p) or None
+        header_badge = "\n".join(p for p in (council_badge, mem_badge) if p) or None
+        prefix_block = "\n".join(p for p in (council_badge, mem_badge, agent_obs_text) if p) or None
 
         # RAG Grounding + Uzun Süreli Epizodik Bellek + Ekli Dosya Bağlamı
         clean_query, attached_file_context = self._extract_attached_files_context(user_prompt)
@@ -1233,14 +1356,14 @@ class UniversalLLMClient:
                 self._append_history("assistant", res)
                 return res
             if grounded_fact:
-                res = f"{council_badge}\n{grounded_fact}" if council_badge else grounded_fact
+                res = f"{header_badge}\n{grounded_fact}" if header_badge else grounded_fact
                 self._append_history("assistant", res)
                 return res
             fallback = (
                 "Nöbetim kaim, bilişsel çekirdeğim mutlak dirlik ve nizam içindedir. "
                 "Linux eBPF sinir kancalarım çekirdek nabzını dinlemekte, Varyasyonel Serbest Enerjim (F -> 0) asgari eşikte tutulmaktadır."
             )
-            res = f"{council_badge}\n{fallback}" if council_badge else fallback
+            res = f"{header_badge}\n{fallback}" if header_badge else fallback
             self._append_history("assistant", res)
             return res
 
@@ -1274,7 +1397,7 @@ class UniversalLLMClient:
             self._append_history("assistant", res)
             return res
         if grounded_fact:
-            res = f"{council_badge}\n{grounded_fact}" if council_badge else grounded_fact
+            res = f"{header_badge}\n{grounded_fact}" if header_badge else grounded_fact
             self._append_history("assistant", res)
             return res
 
@@ -1282,7 +1405,7 @@ class UniversalLLMClient:
             "Nöbetim kaim, bilişsel çekirdeğim mutlak dirlik ve nizam içindedir. "
             "Linux eBPF sinir kancalarım çekirdek nabzını dinlemekte, Varyasyonel Serbest Enerjim (F -> 0) asgari eşikte tutulmaktadır."
         )
-        res = f"{council_badge}\n{fallback}" if council_badge else fallback
+        res = f"{header_badge}\n{fallback}" if header_badge else fallback
         self._append_history("assistant", res)
         return res
 

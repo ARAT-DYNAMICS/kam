@@ -50,6 +50,7 @@ kaggle.json
 # Kaggle Ham Veri Setleri (Büyük Dosyalar)
 data/kaggle/
 data/kam_sessions.json
+data/kam_schedules.json
 data/uploads/
 *.jsonl
 

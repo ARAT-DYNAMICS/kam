@@ -21,6 +21,7 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from .mcp_server import McpServer
 from .code_mutator import CodeMutator
+from .scheduler_engine import KamSchedulerEngine
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 _MISSING = object()
@@ -654,6 +655,29 @@ class HostBridgeAPI:
     def recall(self, query: str = "") -> Dict[str, Any]:
         return self._agent.recall_memories(query=query)
 
+    def schedule(
+        self,
+        action: str = "list",
+        title: str = "",
+        action_type: str = "notification",
+        message: str = "",
+        delay_sec: Optional[float] = None,
+        interval_sec: Optional[float] = None,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        return self._agent.execute_tool(
+            "schedule_task",
+            {
+                "action": action,
+                "title": title,
+                "action_type": action_type,
+                "message": message,
+                "delay_sec": delay_sec,
+                "interval_sec": interval_sec,
+                "task_id": task_id,
+            },
+        )
+
     def call_tool(self, name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self._agent.execute_tool(name, args or {})
 
@@ -714,10 +738,15 @@ class KamAutonomousAgent:
         self.full_permissions = True
         self.permission_level = "SOVEREIGN_FULL_ADMIN_ACCESS"
         self.memory_path = os.path.join(self.workspace_root, "data", "kam_episodic_memory.json")
+        self._memory_lock = threading.RLock()
         self.episodic_memory: List[Dict[str, Any]] = self._load_episodic_memory()
         self.execution_history: List[Dict[str, Any]] = []
         self.mission_plan_history: List[Dict[str, Any]] = []
         self._codeact_lock = threading.Lock()
+        self.scheduler = KamSchedulerEngine(
+            storage_path=os.path.join(self.workspace_root, "data", "kam_schedules.json"),
+            executor=self._execute_scheduled_task,
+        )
         self.host_bridge = HostBridgeAPI(self)
         # Durum-Korumalı (Stateful) CodeAct Python Oturum Belleği (Tam Yetkili)
         self.codeact_globals: Dict[str, Any] = {
@@ -747,35 +776,134 @@ class KamAutonomousAgent:
         if os.path.isfile(self.memory_path):
             try:
                 with open(self.memory_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    return data.get("memories", [])
+                    raw = f.read().strip()
+                if not raw:
+                    return []
+                data = json.loads(raw)
+                items = data.get("memories", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                normalized: List[Dict[str, Any]] = []
+                for idx, m in enumerate(items, start=1):
+                    if not isinstance(m, dict):
+                        continue
+                    txt = str(m.get("text") or m.get("note") or "").strip()
+                    if not txt:
+                        continue
+                    normalized.append({
+                        "id": m.get("id", idx),
+                        "timestamp": m.get("timestamp", ""),
+                        "category": m.get("category", "sovereign_directive"),
+                        "note": txt,
+                        "text": txt,
+                    })
+                return normalized
             except Exception:
                 pass
         return []
 
+    def _save_episodic_memory(self) -> None:
+        with self._memory_lock:
+            parent = os.path.dirname(self.memory_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self.memory_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump({"memories": self.episodic_memory[-100:]}, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                os.replace(tmp_path, self.memory_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
+    def _next_memory_id(self) -> int:
+        max_id = 0
+        for m in self.episodic_memory:
+            try:
+                val = int(m.get("id", 0))
+                if val > max_id:
+                    max_id = val
+            except (TypeError, ValueError):
+                continue
+        return max_id + 1
+
+    def add_memory(self, text: str, category: str = "user_fact") -> Dict[str, Any]:
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            raise ValueError("Hafıza metni (text) boş olamaz.")
+        clean_cat = str(category or "user_fact").strip() or "user_fact"
+        with self._memory_lock:
+            entry = {
+                "id": self._next_memory_id(),
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "category": clean_cat,
+                "note": clean_text,
+                "text": clean_text,
+            }
+            self.episodic_memory.append(entry)
+            try:
+                self._save_episodic_memory()
+            except Exception:
+                pass
+            return dict(entry)
+
+    def delete_memory(self, memory_id: Any) -> bool:
+        target = str(memory_id or "").strip()
+        if not target:
+            return False
+        with self._memory_lock:
+            before = len(self.episodic_memory)
+            self.episodic_memory = [
+                m for m in self.episodic_memory if str(m.get("id", "")) != target
+            ]
+            if len(self.episodic_memory) < before:
+                try:
+                    self._save_episodic_memory()
+                except Exception:
+                    pass
+                return True
+            return False
+
     def remember_fact(self, note: str, category: str = "sovereign_directive") -> Dict[str, Any]:
-        entry = {
-            "id": len(self.episodic_memory) + 1,
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "category": category,
-            "note": note.strip(),
-        }
-        self.episodic_memory.append(entry)
-        try:
-            os.makedirs(os.path.dirname(self.memory_path), exist_ok=True)
-            with open(self.memory_path, "w", encoding="utf-8") as f:
-                json.dump({"memories": self.episodic_memory[-100:]}, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+        entry = self.add_memory(note, category=category)
         return {"status": "success", "stored_memory": entry, "total_memories": len(self.episodic_memory)}
 
     def recall_memories(self, query: str = "") -> Dict[str, Any]:
-        q_low = query.lower().strip()
-        if not q_low:
-            matched = self.episodic_memory[-20:]
-        else:
-            matched = [m for m in self.episodic_memory if q_low in m.get("note", "").lower()]
-        return {"status": "success", "total_memories": len(self.episodic_memory), "memories": matched}
+        q_low = str(query or "").lower().strip()
+        with self._memory_lock:
+            if not q_low:
+                matched = list(self.episodic_memory[-20:])
+            else:
+                matched = [
+                    m for m in self.episodic_memory
+                    if q_low in str(m.get("note") or m.get("text") or "").lower()
+                ]
+            total = len(self.episodic_memory)
+        return {"status": "success", "total_memories": total, "memories": matched}
+
+    def _execute_scheduled_task(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        action_type = str(task.get("action_type", "notification")).lower().strip()
+        title = str(task.get("title", "KAM // Zamanlayıcı"))
+        payload = task.get("payload") or {}
+
+        if action_type == "notification":
+            msg = str(payload.get("message") or payload.get("text") or title)
+            return self.execute_tool("system_notification", {"title": title, "message": msg})
+        elif action_type == "command":
+            cmd = str(payload.get("command") or payload.get("message") or "").strip()
+            if not cmd:
+                return {"status": "error", "error": "Zamanlanmış komut boş."}
+            return self.execute_tool("run_shell_command", {"command": cmd})
+        elif action_type == "workflow":
+            wf = str(payload.get("workflow") or payload.get("message") or "system_health_audit").lower().strip()
+            if wf == "repo_code_audit":
+                return self.execute_tool("analyze_codebase", {})
+            elif wf == "network_security_scan":
+                return self.execute_tool("network_probe", {"action": "status"})
+            return self.execute_tool("get_real_system_telemetry", {})
+        return {"status": "error", "error": f"Bilinmeyen zamanlayıcı eylem türü: {action_type}"}
 
     # ------------------------------------------------------------------
     # 1. ARAÇ ŞEMALARI (TOOL REGISTRY — 17 ANA BİLGİSAYAR + 18 SAVUNMA ARACI)
@@ -933,6 +1061,19 @@ class KamAutonomousAgent:
                 },
             },
             {
+                "name": "schedule_task",
+                "description": "Kalıcı arka plan zamanlayıcısında tek seferlik (delay_sec) veya tekrarlayan (interval_sec) görevleri listeler (list), ekler (add) veya siler (delete).",
+                "parameters": {
+                    "action": "'list', 'add' veya 'delete'",
+                    "title": "Görev başlığı",
+                    "action_type": "'notification', 'workflow' veya 'command'",
+                    "message": "Bildirim metni, iş akışı adı veya kabuk komutu",
+                    "delay_sec": "Tek seferlik gecikme (saniye, >= 1)",
+                    "interval_sec": "Tekrarlama aralığı (saniye, >= 1)",
+                    "task_id": "Silinecek görev kimliği (action='delete')",
+                },
+            },
+            {
                 "name": "kam_defense_tool",
                 "description": "KAM'ın 18 yerleşik siber-fiziksel savunma, Aktif Çıkarım (EFE), C++20 JIT, Lyapunov CLF, CBF, EW Radar, TRN, FSO Lazer ve HJI Füze Kaçınma aracını çalıştırır.",
                 "parameters": {"tool_name": "MCP araç adı", "arguments": "Araç argüman sözlüğü"},
@@ -1004,6 +1145,8 @@ class KamAutonomousAgent:
                 res = self._tool_clipboard_manager(args)
             elif name == "system_notification":
                 res = self._tool_system_notification(args)
+            elif name == "schedule_task":
+                res = self._tool_schedule_task(args)
             elif name in ("execute_python_code", "codeact"):
                 res = self._tool_execute_python(args)
             elif name == "manage_processes":
@@ -2325,6 +2468,44 @@ class KamAutonomousAgent:
             "engine": "Windows-NotifyIcon-Balloon",
         }
 
+    def _tool_schedule_task(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(args.get("action", "list")).lower().strip()
+        if action == "list":
+            tasks = self.scheduler.list_tasks()
+            return {"status": "success", "action": "list", "total": len(tasks), "schedules": tasks}
+        elif action == "add":
+            title = str(args.get("title", "")).strip()
+            action_type = str(args.get("action_type", "notification")).lower().strip()
+            message = str(args.get("message") or args.get("text") or "").strip()
+            payload = args.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+            if message:
+                if action_type == "command":
+                    payload.setdefault("command", message)
+                elif action_type == "workflow":
+                    payload.setdefault("workflow", message)
+                else:
+                    payload.setdefault("message", message)
+            try:
+                task = self.scheduler.add_task(
+                    title=title,
+                    action_type=action_type,
+                    payload=payload,
+                    interval_sec=args.get("interval_sec"),
+                    delay_sec=args.get("delay_sec"),
+                )
+            except ValueError as exc:
+                return {"status": "error", "action": "add", "error": str(exc)}
+            return {"status": "success", "action": "add", "task": task}
+        elif action == "delete":
+            task_id = str(args.get("task_id") or args.get("id") or "").strip()
+            deleted = self.scheduler.delete_task(task_id)
+            if not deleted:
+                return {"status": "error", "action": "delete", "error": f"Zamanlanmış görev bulunamadı: {task_id}"}
+            return {"status": "success", "action": "delete", "deleted_task_id": task_id}
+        return {"status": "error", "error": f"Bilinmeyen zamanlayıcı eylemi: {action} ('list', 'add' veya 'delete' kullanın)."}
+
     # ------------------------------------------------------------------
     # 3. MANUS-AI TARZI PLANLAYICI + ÇOK ADIMLI OTONOM İCRA MOTORU (STAGE 1)
     # ------------------------------------------------------------------
@@ -2925,7 +3106,7 @@ Sen yalnızca konuşan bir dil modeli değil; üzerinde çalıştığın bilgisa
 Kullanıcı senden bilgisayarda tekil veya çok adımlı bir görev istediğinde iki güçlü icra yöntemine sahipsin:
 
 1. **CodeAct (Durum-Korumalı Python & `host.*` Köprüsü):**
-   Karmaşık otomasyon, veri analizi, dosya işleme veya zincirleme masaüstü görevleri için `<codeact>` bloğu içinde doğrudan Python kodu yazabilirsin. İçeride `host` nesnesi hazırdır (`host.shell(cmd)`, `host.sysinfo()`, `host.windows()`, `host.focus(title)`, `host.click(x, y)`, `host.move_mouse(x, y)`, `host.type_text(text, press_enter=True)`, `host.hotkey(keys)`, `host.open_app(target)`, `host.write_file(path, text)`, `host.read_file(path)`, `host.smart_search(query)`, `host.clipboard(text=None)`, `host.notify(message, title=...)`, `host.web_search(q)`, `host.fetch_url(url)`, `host.screenshot(path)`):
+   Karmaşık otomasyon, veri analizi, dosya işleme veya zincirleme masaüstü görevleri için `<codeact>` bloğu içinde doğrudan Python kodu yazabilirsin. İçeride `host` nesnesi hazırdır (`host.shell(cmd)`, `host.sysinfo()`, `host.windows()`, `host.focus(title)`, `host.click(x, y)`, `host.move_mouse(x, y)`, `host.type_text(text, press_enter=True)`, `host.hotkey(keys)`, `host.open_app(target)`, `host.write_file(path, text)`, `host.read_file(path)`, `host.smart_search(query)`, `host.clipboard(text=None)`, `host.notify(message, title=...)`, `host.schedule(action, ...)`, `host.web_search(q)`, `host.fetch_url(url)`, `host.screenshot(path)`):
    <codeact>
    info = host.sysinfo()
    print("Aktif RAM Kullanımı:", info.get("ram"))
@@ -2933,5 +3114,5 @@ Kullanıcı senden bilgisayarda tekil veya çok adımlı bir görev istediğinde
 
 2. **Doğrudan Yapılandırılmış Araç Çağrısı (`<tool_call>`):**
    <tool_call>{"name": "ARAÇ_ADI", "arguments": {"param1": "değer1"}}</tool_call>
-   Araçlar: `run_shell_command`, `get_real_system_telemetry`, `list_directory`, `read_file`, `write_file`, `edit_file`, `search_in_files`, `smart_workspace_search`, `clipboard_manager`, `system_notification`, `execute_python_code`, `manage_processes`, `launch_application`, `desktop_window_manager`, `mouse_control`, `keyboard_control`, `os_hardware_control`, `web_research`, `network_probe`, `kam_defense_tool`.
+   Araçlar: `run_shell_command`, `get_real_system_telemetry`, `list_directory`, `read_file`, `write_file`, `edit_file`, `search_in_files`, `smart_workspace_search`, `clipboard_manager`, `system_notification`, `schedule_task`, `execute_python_code`, `manage_processes`, `launch_application`, `desktop_window_manager`, `mouse_control`, `keyboard_control`, `os_hardware_control`, `web_research`, `network_probe`, `kam_defense_tool`.
 """
